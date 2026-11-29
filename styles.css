@@ -163,7 +163,7 @@ button { font-family: inherit; }
 .lp-btn-row { display: flex; gap: 6px; margin-top: 6px; }
 .lp-btn-row button {
   flex: 1; min-width: 0;
-  padding: 7px 4px;
+  padding: 7px 2px;   /* 文库管理一行 4 个按钮时也能容下 */
   font-size: var(--fs-base);
   border: 1px solid var(--border);
   background: var(--panel);
@@ -752,6 +752,17 @@ button { font-family: inherit; }
   color: var(--text);
 }
 #modal-body .field-label { color: var(--text-sub); font-size: var(--fs-base); display: block; margin-top: 10px; }
+/* 弹窗勾选项：#modal-body input 默认 width:100%，复选框要用更高优先级覆写回来 */
+#modal-body .chk-row {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 12px; cursor: pointer; user-select: none;
+  font-size: var(--fs-base); color: var(--text);
+}
+#modal-body .chk-row input[type="checkbox"] {
+  width: 15px; height: 15px; flex: 0 0 auto;
+  margin: 0; padding: 0; border: 0; background: transparent;
+  accent-color: var(--accent); cursor: pointer;
+}
 /* 弹窗按钮：取消=次要（描边），确定=主要（蓝底白字）。
    注意：这里必须写成「#modal-buttons button#modal-ok」——
    纯 #modal-ok 的优先级低于 #modal-buttons button，会被后者的白底覆盖，
@@ -1340,22 +1351,28 @@ body[data-section="records"] #history-box { flex: 1 1 auto; max-height: none; }
 }
 .tw-chip i { font-style: normal; font-size: var(--fs-xs); color: var(--text-weak); }
 .tw-cloud { display: flex; justify-content: center; width: 100%; margin: 10px auto 0; }
-/* 爱心词云容器适度放大；container-type 让内部 cqw 字号随容器等比缩放，保证布局与显示一致 */
-.tw-heart { position: relative; width: min(100%, 680px); aspect-ratio: 1 / 1; container-type: inline-size; }
+/* 爱心词云：宽度由渲染层按条目数量动态给（内联 width），max-width 兜住窄窗口；
+   container-type 让内部 cqw 字号随容器等比缩放，布局（相对坐标）与显示始终一致 */
+.tw-heart {
+  position: relative; width: min(100%, 680px); max-width: 100%;
+  aspect-ratio: 1 / 1; container-type: inline-size; margin: 0 auto;
+}
 .tw-heart-outline {
   position: absolute; inset: 0; width: 100%; height: 100%;
   pointer-events: none; overflow: visible;
+  filter: drop-shadow(0 0 16px rgba(158, 164, 255, .28));
 }
-.tw-heart-outline path {
-  fill: rgba(255, 122, 162, .10);
-  stroke: #ff7aa2;
-  stroke-width: .9;
-  stroke-linejoin: round;
-}
+/* vector-effect 让描边宽度不随 viewBox 放大：爱心变大时边框依旧是细细的一圈 */
+.tw-heart-outline path { vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke: none; }
+.tw-heart-outline .tw-heart-halo { fill: none; stroke: rgba(255, 150, 205, .16); stroke-width: 5px; }
+.tw-heart-outline .tw-heart-edge { fill: none; stroke: rgba(255, 255, 255, .72); stroke-width: 1px; }
+.tw-heart-outline .tw-heart-ripple { fill: none; stroke: rgba(255, 255, 255, .40); stroke-width: .9px; }
+.tw-heart-outline .tw-heart-ripple-2 { stroke: rgba(255, 255, 255, .26); stroke-width: .8px; }
 .tw-word {
   position: absolute; transform: translate(-50%, -50%);
   white-space: nowrap; line-height: 1; font-weight: var(--fw-strong);
-  text-shadow: 0 1px 2px rgba(0,0,0,.12); cursor: default;
+  text-shadow: 0 0 3px rgba(255,255,255,.95), 0 1px 2px rgba(255,255,255,.75);
+  cursor: default;
 }
 .tw-word:hover { filter: brightness(1.15); z-index: 2; }
 /* 标签墙条目可点击：跳转到搜索功能区并检索该标签 */
@@ -1371,7 +1388,7 @@ body[data-section="dashboard"] #split-left { display: none; }
 body[data-section="search"] #left-panel,
 body[data-section="search"] #split-left { display: none; }
 
-/* 记录为全宽舞台（上下布局）：上方最近添加、下方打开历史 */
+/* 最新添加为全宽舞台：单面板展示最近添加记录卡片 */
 body[data-section="records"] #left-panel,
 body[data-section="records"] #split-left { display: none; }
 .rec-panel .rec-title {

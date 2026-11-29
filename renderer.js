@@ -11,12 +11,14 @@ const ICONS = {
   '音频': '🎵', '压缩包': '🗜️', '程序与代码': '⚙️', '其他': '📃'
 };
 const CAT_CHIPS = ['全部', '图片', '视频', '文档', '音频', '压缩包', '其他'];
+// 「最新添加」保留的记录条数（本地 localStorage，只存记录、不动文件）
+const RECENT_MAX = 15;
 
 // ---------- 全局状态 ----------
 const state = {
   homeDirs: {},
   openHistory: JSON.parse(localStorage.getItem('fm_open_history') || '[]'),
-  // 「最近添加」：通过「添加文件 / 批量添加」导入文库的文件，最多 10 条
+  // 「最近添加」：通过「添加文件 / 批量添加」导入文库的文件，最多 RECENT_MAX 条
   recentAdded: JSON.parse(localStorage.getItem('fm_recent_added') || '[]'),
   recentHidden: localStorage.getItem('fm_recent_hidden') === '1',
   historyHidden: localStorage.getItem('fm_history_hidden') === '1',
@@ -557,6 +559,19 @@ async function pickFilesSafe() {
   } catch {}
   return inlinePickFiles();
 }
+// 「转入」专用：优先用系统对话框（带 .zip 过滤），不可用时回退内置选择器并挑出 zip
+async function pickArchiveSafe() {
+  try {
+    if (typeof window.api.pickArchive === 'function') {
+      const p = await window.api.pickArchive();
+      if (p) return p;
+    }
+  } catch {}
+  const files = await pickFilesSafe();
+  const hit = (files || []).find(p => /\.zip$/i.test(p));
+  if (!hit) { toast('请选择 .zip 格式的文库副本压缩包', true); return null; }
+  return hit;
+}
 // 多选文件夹（「批量添加（组）」用）：系统对话框可一次挑多个，失败则回退内置多选
 async function pickFoldersSafe() {
   try {
@@ -662,7 +677,7 @@ function clearHistoryRecords() {
   }, '清空');
 }
 
-// ---------- 最近添加（导入文库的文件，最多 10 条） ----------
+// ---------- 最近添加（导入文库的文件，最多 RECENT_MAX 条） ----------
 function catOfPath(p) {
   const ext = String(p || '').split('.').pop().toLowerCase();
   if (['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'heic', 'tiff', 'ico'].includes(ext)) return '图片';
@@ -691,7 +706,7 @@ function addRecentAdded(paths, libNameOrRoot) {
       libName: libName || '', at: now
     });
   }
-  if (state.recentAdded.length > 10) state.recentAdded.length = 10;
+  if (state.recentAdded.length > RECENT_MAX) state.recentAdded.length = RECENT_MAX;
   localStorage.setItem('fm_recent_added', JSON.stringify(state.recentAdded));
   if (state.section === 'records') renderRecordsStage();
 }
@@ -1034,7 +1049,7 @@ function fillWall(bodyId, kind) {
     if (!el) return;
     const items = (res && Array.isArray(res[key])) ? res[key] : [];
     el.className = '';
-    el.innerHTML = buildTagWall(items);
+    el.innerHTML = buildTagWall(items, kind);
     el.querySelectorAll('.tw-clickable').forEach(node => {
       node.setAttribute('role', 'button');
       node.tabIndex = 0;
@@ -1049,14 +1064,14 @@ function fillWall(bodyId, kind) {
 }
 
 // 词墙（标签墙 / 作者墙共用）：≤10 个分两行平铺；>10 个组成爱心词云，字号按拥有该项的组数
-function buildTagWall(tags) {
+function buildTagWall(tags, kind) {
   if (!tags.length) return '<div class="stage-empty"><div class="big">🏷</div><div>还没有任何条目</div><div class="empty-sub">给文件组打上标签或作者后，这里会汇总展示</div></div>';
   if (tags.length <= 10) {
     const half = Math.ceil(tags.length / 2);
     const row = arr => arr.map(t => tagWallChip(t)).join('');
     return `<div class="tw-grid two-rows"><div class="tw-row">${row(tags.slice(0, half))}</div><div class="tw-row">${row(tags.slice(half))}</div></div>`;
   }
-  return tagHeartCloud(tags);
+  return tagHeartCloud(tags, kind);
 }
 function tagWallChip(t) {
   const name = String(t.name || '');
@@ -1064,9 +1079,14 @@ function tagWallChip(t) {
   const n = Number(t.groupCount) || 0;
   return `<span class="tw-chip tw-clickable" data-tag="${escapeHtml(name)}" style="--tw-c:${c}" title="${escapeHtml(name)}：${n} 个组">${escapeHtml(name)}<i>${n}</i></span>`;
 }
-// 爱心词云：先用参数方程画出可见爱心轮廓，再把标签名称放进轮廓内部（同一坐标系）
-// 参数方程：x=16sin³t，y=13cos t−5cos2t−2cos3t−cos4t（数学坐标 y 向上），映射为容器 0~100 百分比坐标
+// 爱心词云：参数方程画出爱心轮廓，条目名称放进轮廓内部（统一的 0~100 相对坐标系）。
+// 参数方程：x=16sin³t，y=13cos t−5cos2t−2cos3t−cos4t（数学坐标 y 向上），映射为容器百分比坐标。
+// 条目多时按比例缩小「相对字号」k，同时把容器物理宽度放大到 680/k（max-width 兜住窄窗口）：
+// 文字的物理大小基本不变，爱心范围却随条目数量变大，因此所有名称都能无重叠地排进去。
 const HEART_K = 2.4, HEART_CX = 50, HEART_CY = 50;
+const HEART_BASE_W = 680;      // 条目很少时的基准宽度（px）
+const HEART_CAPACITY = 1500;   // 0~100 坐标系中，扣掉轮廓与间隙后大致可用的文字面积
+let heartUid = 0;              // 两张墙各生成一份 SVG，渐变 id 必须唯一
 function heartParam(t) {
   const hx = 16 * Math.pow(Math.sin(t), 3);
   const hy = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
@@ -1074,7 +1094,7 @@ function heartParam(t) {
 }
 // 爱心轮廓采样点（0~100 容器百分比坐标），轮廓绘制与文字布局共用同一组点
 function heartPolygon(N) {
-  N = N || 120;
+  N = N || 160;
   const pts = [];
   for (let i = 0; i < N; i++) pts.push(heartParam(i / N * Math.PI * 2));
   return pts;
@@ -1088,61 +1108,131 @@ function pointInHeart(x, y, poly) {
   }
   return inside;
 }
+const HEART_POLY = heartPolygon(160);
+// 内部位图：一次算好「某点是否在爱心内」，布局时四角判定变成 O(1)，上百个条目也能瞬间排完。
+// 懒加载，仪表盘没打开时不做这份计算。
+const MASK_RES = 2, MASK_N = 100 * MASK_RES + 1;
+let HEART_MASK = null;
+function heartInside(x, y) {
+  if (!HEART_MASK) {
+    HEART_MASK = new Uint8Array(MASK_N * MASK_N);
+    for (let iy = 0; iy < MASK_N; iy++)
+      for (let ix = 0; ix < MASK_N; ix++)
+        HEART_MASK[iy * MASK_N + ix] = pointInHeart(ix / MASK_RES, iy / MASK_RES, HEART_POLY) ? 1 : 0;
+  }
+  const ix = Math.round(x * MASK_RES), iy = Math.round(y * MASK_RES);
+  return ix >= 0 && ix < MASK_N && iy >= 0 && iy < MASK_N && HEART_MASK[iy * MASK_N + ix] === 1;
+}
 // 标签文字宽度（相对容器宽度的百分比）：中文按 1em，ASCII 按 0.56em
 function tagTextWidthPct(name, fsPct) {
   let em = 0;
   for (const ch of String(name)) em += /[\x00-\xff]/.test(ch) ? 0.56 : 1;
   return em * fsPct;
 }
-// 爱心轮廓 SVG path
-function heartOutlinePath() {
-  const parts = heartPolygon(120).map((p, i) => (i ? 'L' : 'M') + p.x.toFixed(2) + ' ' + p.y.toFixed(2));
+// 爱心轮廓 SVG path；scale<1 时生成同心小爱心（波动层）
+function heartOutlinePath(scale = 1) {
+  const parts = HEART_POLY.map((p, i) => {
+    const x = 50 + (p.x - 50) * scale, y = 55 + (p.y - 55) * scale;
+    return (i ? 'L' : 'M') + x.toFixed(2) + ' ' + y.toFixed(2);
+  });
   return parts.join(' ') + ' Z';
 }
-// 爱心词云：先画可见轮廓，再把标签放进爱心内部。字号大的先放、靠近中心，逐个避开已占区域，
-// 并保证整段文字的四角都在爱心内（不会越界），尽量互不重叠。
-function tagHeartCloud(tags) {
+// 渐变 + 柔光 + 两层同心波纹爱心；边框用极细的低透明度描边取代原来明显的粉红实线
+function heartSvg(uid, kind) {
+  const grad = `tw-g-${uid}`, hi = `tw-h-${uid}`;
+  const stops = kind === 'author'
+    ? '<stop offset="0%" stop-color="#a9c8ff"/><stop offset="42%" stop-color="#d8b8ff"/><stop offset="100%" stop-color="#ff9fd6"/>'
+    : '<stop offset="0%" stop-color="#8ed9ff"/><stop offset="40%" stop-color="#c0b4ff"/><stop offset="100%" stop-color="#ffa6d2"/>';
+  const outer = heartOutlinePath(1);
+  return `<svg class="tw-heart-outline" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="${grad}" x1="12%" y1="4%" x2="88%" y2="96%">${stops}</linearGradient>
+      <radialGradient id="${hi}" cx="46%" cy="34%" r="66%">
+        <stop offset="0%" stop-color="#ffffff" stop-opacity=".82"/>
+        <stop offset="55%" stop-color="#ffffff" stop-opacity=".16"/>
+        <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+    <path d="${outer}" fill="url(#${grad})" fill-opacity=".60"/>
+    <path d="${outer}" fill="url(#${hi})"/>
+    <path class="tw-heart-ripple" d="${heartOutlinePath(0.78)}"/>
+    <path class="tw-heart-ripple tw-heart-ripple-2" d="${heartOutlinePath(0.52)}"/>
+    <path class="tw-heart-halo" d="${outer}"/>
+    <path class="tw-heart-edge" d="${outer}"/>
+  </svg>`;
+}
+// 按相对字号系数 k 做一次严格不重叠布局；放不下就返回 null，由外层继续缩小 k
+function layoutHeartWords(items, k) {
+  const step = Math.max(1, Math.min(2, 2 * k));
+  const grid = [];
+  for (let y = 22; y <= 92; y += step)
+    for (let x = 10; x <= 90; x += step)
+      if (heartInside(x, y)) grid.push({ x, y, d: Math.hypot(x - 50, (y - 55) * 0.9) });
+  grid.sort((a, b) => a.d - b.d || a.x - b.x || a.y - b.y);
+  const gapX = 0.30 + 0.50 * k, gapY = 0.20 + 0.30 * k;
+  const insideBox = (p, hw, hh) =>
+    heartInside(p.x - hw, p.y - hh) && heartInside(p.x + hw, p.y - hh) &&
+    heartInside(p.x - hw, p.y + hh) && heartInside(p.x + hw, p.y + hh);
+  const boxes = items.map(it => {
+    const fs = it.fs * k;
+    return { hw: tagTextWidthPct(it.name, fs) / 2, hh: Math.max(0.45, fs * 0.58) };
+  });
+  // 按 x 分桶：碰撞检测只查候选点所在桶，避免上百个条目时 O(n²) 逐点比较
+  const CELL = 4, maxHW = Math.max(...boxes.map(b => b.hw));
+  const buckets = new Map(), cellOf = x => Math.floor(x / CELL);
+  const register = (q) => {
+    const lo = cellOf(q.x - q.hw - maxHW - gapX), hi = cellOf(q.x + q.hw + maxHW + gapX);
+    for (let c = lo; c <= hi; c++) {
+      let arr = buckets.get(c);
+      if (!arr) { arr = []; buckets.set(c, arr); }
+      arr.push(q);
+    }
+  };
+  const collides = (p, b) => {
+    const arr = buckets.get(cellOf(p.x));
+    return !!arr && arr.some(q =>
+      Math.abs(q.x - p.x) < q.hw + b.hw + gapX && Math.abs(q.y - p.y) < q.hh + b.hh + gapY);
+  };
+  const pos = new Array(items.length);
+  const order = items.map((_, i) => i)
+    .sort((a, b) => items[b].fs - items[a].fs || tagCompare(items[a].name, items[b].name));
+  for (const i of order) {
+    const b = boxes[i];
+    const pick = grid.find(p => insideBox(p, b.hw, b.hh) && !collides(p, b));
+    if (!pick) return null;
+    register({ x: pick.x, y: pick.y, hw: b.hw, hh: b.hh });
+    pos[i] = pick;
+  }
+  return { pos, fsList: items.map(it => it.fs * k) };
+}
+function tagHeartCloud(tags, kind) {
   const counts = tags.map(t => Number(t.groupCount) || 0);
   const max = Math.max(1, ...counts), min = Math.min(...counts);
   const span = Math.max(1, max - min);
   const items = tags.map((t, i) => ({
     name: String(t.name || ''), n: counts[i],
-    fs: 2.2 + (counts[i] - min) / span * 3.6   // 2.2~5.8 cqw，随容器等比缩放；拥有该标签的组越多越大
+    fs: 2.2 + (counts[i] - min) / span * 3.6   // 2.2~5.8 cqw，拥有该标签的组越多越大
   }));
-  const poly = heartPolygon(120);
-  // 候选网格：按到中心的距离由内向外，保证大标签靠中心、小标签向外铺开
-  const grid = [];
-  for (let y = 24; y <= 90; y += 2)
-    for (let x = 14; x <= 86; x += 2)
-      grid.push({ x, y, d: Math.hypot((x - 50), (y - 55) * 0.9) });
-  grid.sort((a, b) => a.d - b.d || a.x - b.x || a.y - b.y);
-  const insideBox = (p, hw, hh) => {
-    for (const sx of [-1, 1]) for (const sy of [-1, 1])
-      if (!pointInHeart(p.x + sx * hw, p.y + sy * hh, poly)) return false;
-    return true;
-  };
-  const placed = [], pos = new Array(items.length);
-  const order = items.map((_, i) => i)
-    .sort((a, b) => items[b].fs - items[a].fs || tagCompare(items[a].name, items[b].name));
-  for (const i of order) {
-    const it = items[i];
-    const hw = tagTextWidthPct(it.name, it.fs) / 2;
-    const hh = Math.max(1.4, it.fs * 0.55);
-    // 首选：四角都在爱心内且与已放文字不重叠
-    let pick = grid.find(p => insideBox(p, hw, hh) &&
-      !placed.some(q => Math.abs(q.x - p.x) < q.hw + hw + 0.8 && Math.abs(q.y - p.y) < q.hh + hh + 0.5));
-    // 退化：只要求在爱心内，允许轻微重叠
-    if (!pick) pick = grid.find(p => insideBox(p, hw, hh));
-    if (!pick) pick = { x: 50, y: 55 };
-    placed.push({ x: pick.x, y: pick.y, hw, hh });
-    pos[i] = pick;
+  // 先按文字总面积估算所需缩放，再逐次收紧直到「严格无重叠」布局成功
+  const totalArea = items.reduce((s, it) =>
+    s + (tagTextWidthPct(it.name, it.fs) + 1.2) * (it.fs * 1.16 + 0.9), 0);
+  let k = Math.max(0.08, Math.min(1, Math.sqrt(HEART_CAPACITY / Math.max(1, totalArea)) * 0.95));
+  let layout = null;
+  for (let i = 0; i < 14; i++) {
+    layout = layoutHeartWords(items, k);
+    if (layout) break;
+    k *= 0.82;
   }
+  // 极端情况下的兜底：字号压到最小仍逐个可放（爱心已放大到上限）
+  if (!layout) layout = layoutHeartWords(items, 0.05) ||
+    { pos: items.map(() => ({ x: 50, y: 55 })), fsList: items.map(it => it.fs * 0.05) };
+  const W = Math.min(2200, Math.round(HEART_BASE_W / k));
   const words = items.map((it, i) => {
-    const p = pos[i], c = metaTagColor(it.name);
-    return `<span class="tw-word tw-clickable" data-tag="${escapeHtml(it.name)}" style="left:${p.x.toFixed(2)}%;top:${p.y.toFixed(2)}%;font-size:${it.fs.toFixed(2)}cqw;color:${c}" title="${escapeHtml(it.name)}：${it.n} 个组">${escapeHtml(it.name)}</span>`;
+    const p = layout.pos[i], c = metaTagColor(it.name);
+    return `<span class="tw-word tw-clickable" data-tag="${escapeHtml(it.name)}" style="left:${p.x.toFixed(2)}%;top:${p.y.toFixed(2)}%;font-size:${layout.fsList[i].toFixed(3)}cqw;color:${c}" title="${escapeHtml(it.name)}：${it.n} 个组">${escapeHtml(it.name)}</span>`;
   }).join('');
-  return `<div class="tw-cloud"><div class="tw-heart">
-    <svg class="tw-heart-outline" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path d="${heartOutlinePath()}"/></svg>
+  return `<div class="tw-cloud"><div class="tw-heart" style="width:${W}px">
+    ${heartSvg(++heartUid, kind)}
     ${words}
   </div></div>`;
 }
@@ -1235,7 +1325,7 @@ function renderSearchStage() {
   });
 }
 
-// 最新添加（全宽单面板）：仅「最近添加」，最多 10 条，可隐藏 / 清空
+// 最新添加（全宽单面板）：仅「最近添加」，最多 RECENT_MAX 条，可隐藏 / 清空
 // 仅改显示样式：记录行改为卡片网格，保留 data-recent 供原有点击打开逻辑使用
 function recordCardsHTML(items, attr) {
   if (!items.length) return '<div class="list-empty" style="padding:10px">暂无记录</div>';
@@ -1254,12 +1344,12 @@ function recordCardsHTML(items, attr) {
 function renderRecordsStage() {
   const box = $('#records-stage-body');
   if (!box) return;
-  const recent = state.recentAdded.slice(0, 10);
+  const recent = state.recentAdded.slice(0, RECENT_MAX);
   box.innerHTML = `
-    <div class="stage-title"><span>📥 最新添加</span><span class="stage-sub">最近添加的文件，保留最近 10 条</span></div>
+    <div class="stage-title"><span>📥 最新添加</span><span class="stage-sub">最近添加的文件，保留最近 ${RECENT_MAX} 条</span></div>
     <div class="stage-panel rec-panel">
       <div class="panel-title rec-title">
-        <span>📥 最近添加 <span class="rec-count">${state.recentAdded.length} / 10</span></span>
+        <span>📥 最近添加 <span class="rec-count">${state.recentAdded.length} / ${RECENT_MAX}</span></span>
         <span class="rec-acts">
           <button id="rec-toggle-recent" class="stage-act">${state.recentHidden ? '展开' : '隐藏'}</button>
           <button id="rec-clear-recent" class="stage-act">清空</button>
@@ -2864,34 +2954,95 @@ $('#btn-lib-new').onclick = () => openLibCreateModal();
 function openLibMigrateModal(prev = {}) {
   const libName = baseName(state.libRoot);
   showModal('迁移文库', `
-    <div class="hint">将把文库「<b>${escapeHtml(libName)}</b>」整体移动到新位置：所有文件与账本（含标签/预览图）一起移动，迁移后原位置不再保留。</div>
+    <div class="hint">默认把文库「<b>${escapeHtml(libName)}</b>」整体移动到新位置：所有文件与账本（含标签/预览图）一起移动，迁移后原位置不再保留。</div>
     <label class="field-label">目标位置</label>
-    <div class="search-row"><input id="m-lib-path" placeholder="点击右侧「选择…」指定目标位置" readonly value="${escapeHtml(prev.path || '')}"><button id="m-lib-pick" type="button">选择…</button></div>`,
+    <div class="search-row"><input id="m-lib-path" placeholder="点击右侧「选择…」指定目标位置" readonly value="${escapeHtml(prev.path || '')}"><button id="m-lib-pick" type="button">选择…</button></div>
+    <label class="chk-row"><input type="checkbox" id="m-lib-zip"${prev.zip ? ' checked' : ''}><span>创建压缩包副本</span></label>
+    <div class="hint">勾选后<b>不移动原文库</b>，而是在目标位置生成「<b>${escapeHtml(libName)}.zip</b>」文库副本（含文件、账本、标签与预览图），可交给其他用户用「转入」还原成新文库；未勾选则仍为整体迁移。</div>`,
     async () => {
       const newParent = $('#m-lib-path').value.trim();
+      const asZip = !!($('#m-lib-zip') && $('#m-lib-zip').checked);
       if (!newParent) { toast('请先选择目标位置', true); return true; }
-      const r = await window.api.libMigrate(state.libRoot, newParent);
-      if (r.error) { toast(r.error, true); return true; }
-      state.libRoot = r.path;
-      localStorage.setItem('fm_lib_root', r.path);
-      state.libSel = null;
-      state.libExpanded.clear();
-      state.libPageNum = 1;
-      clearLibFilters();
-      toast(`文库迁移完成：${r.path}`);
-      state.view = 'lib';
-      await loadLibrary();
-      renderBreadcrumb();
+      const okBtn = $('#modal-ok');
+      okBtn.disabled = true;
+      try {
+        if (asZip) toast('正在生成文库副本压缩包，请稍候…');
+        const r = await window.api.libMigrate(state.libRoot, newParent, asZip);
+        if (r.error) { toast(r.error, true); return true; }
+        if (r.zip) {
+          toast(`文库副本已生成：${r.path}（${r.entries} 项，${fmtSize(r.size)}）`);
+          return;   // 原文库未移动，不切换当前文库
+        }
+        state.libRoot = r.path;
+        localStorage.setItem('fm_lib_root', r.path);
+        state.libSel = null;
+        state.libExpanded.clear();
+        state.libPageNum = 1;
+        clearLibFilters();
+        toast(`文库迁移完成：${r.path}`);
+        state.view = 'lib';
+        await loadLibrary();
+        renderBreadcrumb();
+      } finally { okBtn.disabled = false; }
     }, '开始迁移');
   $('#m-lib-pick').onclick = async () => {
+    const curZip = $('#m-lib-zip') ? $('#m-lib-zip').checked : (prev.zip || false);
     const p = await pickFolderSafe();
-    if (p) openLibMigrateModal({ path: p });
+    if (p) openLibMigrateModal({ path: p, zip: curZip });
   };
 }
 $('#btn-lib-migrate').onclick = () => {
   if (!state.libRoot) { toast('请先选择要迁移的文库', true); return; }
   openLibMigrateModal();
 };
+
+// ---------- 转入文库（与「创建压缩包副本」配对，实现文库分享） ----------
+function openLibImportModal(prev = {}) {
+  showModal('转入文库', `
+    <div class="hint">把「迁移 → 创建压缩包副本」生成的 .zip 还原成一个新文库：解压后自动登记并重新扫描账本，已有文库不受影响。</div>
+    <label class="field-label">文库副本压缩包</label>
+    <div class="search-row"><input id="m-imp-zip" placeholder="点击右侧「选择…」指定 .zip 文件" readonly value="${escapeHtml(prev.zip || '')}"><button id="m-imp-zip-pick" type="button">选择…</button></div>
+    <label class="field-label">转入位置（新文库建在此目录下）</label>
+    <div class="search-row"><input id="m-imp-path" placeholder="点击右侧「选择…」指定位置" readonly value="${escapeHtml(prev.path || '')}"><button id="m-imp-path-pick" type="button">选择…</button></div>
+    <div class="hint">新文库名称取自压缩包文件名（不含 .zip）；若该位置已有同名文件夹会直接提示失败，不会覆盖。压缩包来自他人，导入时会校验路径穿越与体积上限。</div>`,
+    async () => {
+      const zipPath = $('#m-imp-zip').value.trim();
+      const parentPath = $('#m-imp-path').value.trim();
+      if (!zipPath) { toast('请先选择文库副本压缩包', true); return true; }
+      if (!parentPath) { toast('请先选择转入位置', true); return true; }
+      const okBtn = $('#modal-ok');
+      okBtn.disabled = true;
+      try {
+        toast('正在解压并登记新文库，请稍候…');
+        const r = await window.api.libImportArchive(zipPath, parentPath);
+        if (r.error) { toast(r.error, true); return true; }
+        state.libRoot = r.path;
+        localStorage.setItem('fm_lib_root', r.path);
+        state.libSel = null;
+        state.libExpanded.clear();
+        state.libGroupsExpanded.clear();
+        state.libTagFilter = null;
+        state.libAuthorFilter = null;
+        state.libPageNum = 1;
+        clearLibFilters();
+        state.view = 'lib';
+        await loadLibrary();
+        renderBreadcrumb();
+        toast(`已转入文库「${r.name}」：${r.path}（${r.files} 个文件）`);
+      } finally { okBtn.disabled = false; }
+    }, '开始转入');
+  $('#m-imp-zip-pick').onclick = async () => {
+    const curPath = $('#m-imp-path') ? $('#m-imp-path').value.trim() : (prev.path || '');
+    const z = await pickArchiveSafe();
+    if (z) openLibImportModal({ zip: z, path: curPath });
+  };
+  $('#m-imp-path-pick').onclick = async () => {
+    const curZip = $('#m-imp-zip') ? $('#m-imp-zip').value.trim() : (prev.zip || '');
+    const p = await pickFolderSafe();
+    if (p) openLibImportModal({ zip: curZip, path: p });
+  };
+}
+$('#btn-lib-import').onclick = () => openLibImportModal();
 
 $('#btn-new-group').onclick = () => {
   if (!state.libData) { toast('请先创建或选择文库', true); return; }

@@ -5,6 +5,7 @@ const fss = require('fs');
 const os = require('os');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
+const zipTool = require('./zipTool');
 
 // ================= 中文输入法（IME）支持 =================
 // 背景（本机实测）：
@@ -236,8 +237,8 @@ ipcMain.handle('fs:list', async (e, dirPath) => {
       names.filter(n => !n.startsWith('.')).map(n => statEntry(path.join(dirPath, n), n))
     );
     const list = entries.filter(Boolean);
-    // 文件夹在前，各自按名称排序
-    list.sort((a, b) => (b.isDir - a.isDir) || a.name.localeCompare(b.name, 'zh'));
+    // 文件夹在前，各自按名称「自然排序」（数字按数值，1 / 2 / 10 而不是 1 / 10 / 2）
+    list.sort((a, b) => (b.isDir - a.isDir) || tagCompare(a.name, b.name));
     return { entries: list };
   } catch (err) {
     return { error: err.message };
@@ -790,6 +791,18 @@ ipcMain.handle('dialog:pickFiles', async (e) => {
   } catch { return []; }
 });
 
+// 单文件选择器：只列 .zip，供「转入」挑选文库副本压缩包
+ipcMain.handle('dialog:pickArchive', async (e) => {
+  try {
+    const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(e.sender), {
+      title: '选择文库副本压缩包（.zip）',
+      properties: ['openFile'],
+      filters: [{ name: 'ZIP 文库副本', extensions: ['zip'] }]
+    });
+    return r.canceled ? null : r.filePaths[0];
+  } catch { return null; }
+});
+
 // 多选文件夹（「批量添加（组）」用）：一次可挑多个文件夹，每个作为一组
 ipcMain.handle('dialog:pickFolders', async (e) => {
   try {
@@ -1173,6 +1186,7 @@ async function collectFiles(dir, depth = 0) {
   if (depth > 8) return { fileCount, totalSize, files };
   let names = [];
   try { names = await fs.readdir(dir); } catch { return { fileCount, totalSize, files }; }
+  names.sort(tagCompare);   // 遍历顺序也固定成自然序，子目录里的文件不会插到奇怪的位置
   for (const n of names) {
     if (n.startsWith('.')) continue;
     const fp = path.join(dir, n);
@@ -1186,6 +1200,10 @@ async function collectFiles(dir, depth = 0) {
       files.push({ name: n, path: fp, size: st.size, category: categorize(path.extname(n)) });
     }
   }
+  // fs.readdir 的顺序由文件系统决定（Windows 上常是按字符的字典序），
+  // 会出现 1.jpg / 10.jpg / 11.jpg / 2.jpg。统一按名称自然排序后，组内卡片、
+  // 组详情列表、封面选取才与用户预期的数字顺序一致。
+  files.sort((a, b) => tagCompare(a.name, b.name));
   return { fileCount, totalSize, files };
 }
 
@@ -1234,7 +1252,7 @@ async function scanLibrary(root) {
       const groups = [];
       let gNames = [];
       try { gNames = await fs.readdir(catPath); } catch {}
-      for (const g of gNames.sort()) {
+      for (const g of gNames.sort(tagCompare)) {
         if (g.startsWith('.')) continue;
         const gp = path.join(catPath, g);
         let st;
@@ -1625,11 +1643,28 @@ ipcMain.handle('lib:create', async (e, { parentPath, name }) => {
   } catch (err) { return { error: err.message }; }
 });
 
-// 迁移文库：整个文库（文件+账本）移动到新路径，并更新注册表与账本
-ipcMain.handle('lib:migrate', async (e, { oldPath, newParent }) => {
+// 迁移文库 / 创建压缩包副本：
+// asZip=false（默认）保持原行为 —— 整个文库（文件+账本）搬到新路径并更新注册表；
+// asZip=true 时原文库原地不动，只在目标位置生成「<库名>.zip」副本，供「转入」还原。
+ipcMain.handle('lib:migrate', async (e, { oldPath, newParent, asZip }) => {
   if (!isAllowed(oldPath) || !isAllowed(newParent)) return { error: '无权访问该目录' };
   try {
     const libName = path.basename(oldPath);
+    if (asZip) {
+      const zipPath = path.join(newParent, libName + '.zip');
+      const bad = nameError(libName + '.zip');
+      if (bad) return { error: '文库名不能用作压缩包文件名：' + bad };
+      const realOld = canonicalPath(oldPath), realZip = canonicalPath(zipPath);
+      if (!realZip || (realOld && withinRoot(realOld, realZip)))
+        return { error: '压缩包不能存放在文库内部，请选择文库之外的位置' };
+      if (!isAllowed(zipPath)) return { error: '无权在该位置创建压缩包' };
+      if (fss.existsSync(zipPath)) return { error: '目标位置已存在同名压缩包：' + zipPath };
+      const st = await fs.stat(oldPath);
+      if (!st.isDirectory()) return { error: '文库路径不是文件夹' };
+      await fs.mkdir(newParent, { recursive: true });
+      const r = await zipTool.createZip(oldPath, zipPath);
+      return { ok: true, zip: true, path: zipPath, entries: r.entries, size: r.size };
+    }
     const target = path.join(newParent, libName);
     if (fss.existsSync(target)) return { error: '目标位置已存在同名文件夹：' + target };
     await fs.mkdir(newParent, { recursive: true });
@@ -1651,6 +1686,44 @@ ipcMain.handle('lib:migrate', async (e, { oldPath, newParent }) => {
     if (lib) lib.path = target;
     writeRegistry(reg);
     return { ok: true, path: target };
+  } catch (err) { return { error: err.message }; }
+});
+
+// 转入文库：把「迁移 → 创建压缩包副本」生成的 .zip 解压成新文库。
+// 新文库名 = 压缩包文件名去掉扩展名；解压到临时目录再就位，失败不会留下半份文库。
+ipcMain.handle('lib:importArchive', async (e, { zipPath, parentPath }) => {
+  if (!isAllowed(zipPath) || !isAllowed(parentPath)) return { error: '无权访问该路径' };
+  try {
+    if (!/\.zip$/i.test(zipPath)) return { error: '请选择 .zip 格式的文库副本压缩包' };
+    let st;
+    try { st = await fs.stat(zipPath); } catch { return { error: '压缩包不存在：' + zipPath }; }
+    if (!st.isFile()) return { error: '请选择压缩包文件，不是文件夹' };
+    const name = path.basename(zipPath, path.extname(zipPath)).trim();
+    const bad = nameError(name);
+    if (bad) return { error: '压缩包文件名不能用作文库名：' + bad };
+    const target = path.join(parentPath, name);
+    if (!isAllowed(target)) return { error: '无权在该位置创建文库' };
+    if (fss.existsSync(target)) return { error: '目标位置已存在同名文件夹：' + target };
+    if (readRegistry().libraries.some(l => l.path === target))
+      return { error: '该位置已登记为文库：' + target };
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'fm-lib-import-'));
+    try {
+      const r = await zipTool.extractZip(zipPath, tmp);
+      await fs.mkdir(parentPath, { recursive: true });
+      await moveInto(tmp, target);       // 同盘 rename，跨盘复制+校验后删临时目录
+      const scanned = await scanLibrary(target);   // 以新位置重建账本（相对路径自动还原）
+      if (scanned.error) throw new Error(scanned.error);
+      const reg = readRegistry();
+      if (!reg.libraries.some(l => l.path === target))
+        reg.libraries.push({ name, path: target, createdAt: Date.now() });
+      writeRegistry(reg);
+      return { ok: true, name, path: target, files: r.files, bytes: r.bytes };
+    } catch (err) {
+      await fs.rm(target, { recursive: true, force: true }).catch(() => {});
+      return { error: err.message };
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+    }
   } catch (err) { return { error: err.message }; }
 });
 
