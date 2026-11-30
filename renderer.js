@@ -397,27 +397,116 @@ function isTextFile(name) {
   return TEXT_EXTS.has(ext);
 }
 
-// ---------- 缩略图（v0.4.6：图片 + 视频）----------
+// ---------- 缩略图（v0.4.6：图片 + 视频；v0.4.9：按需加载优化）----------
 // 卡片 HTML 里给图片/视频文件的 .t-slot 加 data-thumb=源路径；渲染后异步填充。
 // 缩略图由主进程按需生成并缓存，失败时保留原图标（降级）。
+// 以前每次重绘都把整页所有卡片一次性送去主进程、再一次性插入 <img>：图片一多，
+// 几十张 JPEG 同时读盘 + 解码就会掉帧。现在改为：
+//   ① 缓存「源路径 → 缩略图路径」，翻页回来不再重复走 IPC；
+//   ② 只请求进入视口（含 250px 预取）的卡片，屏外的等滚动到再补；
+//   ③ 每批最多 12 个、串行发请求，主进程不会一次被打满；
+//   ④ 图片分帧挂载 + loading=lazy / decoding=async，解码不阻塞滚动；
+//   ⑤ 视图切换时断开观察器、作废旧结果。
 let thumbSeq = 0;
 let thumbSuppress = false;   // 清除缓存后的那次重绘：只回退图标，不重新生成
+const thumbPathCache = new Map();
+const THUMB_PATH_CACHE_MAX = 4000;
+const THUMB_BATCH = 12;
+let thumbObserver = null;
+// 请求队列做成全局单例：上一视图的请求还在途时切换视图，新页的批次也能被接着消费，
+// 不会因为「正在请求」标志把新页永久挡住。
+let thumbQueue = [];
+let thumbFetching = false;
+function clearThumbPathCache() { thumbPathCache.clear(); }
+function invalidateThumbs() {
+  thumbSeq++;
+  thumbQueue = [];
+  if (thumbObserver) { thumbObserver.disconnect(); thumbObserver = null; }
+}
+// 只缓存成功结果：生成失败（ffmpeg 忙、文件被临时占用等）不写入缓存，下次可见时会重试
+function rememberThumbPath(src, tp) {
+  if (!tp) return;
+  if (thumbPathCache.size >= THUMB_PATH_CACHE_MAX) thumbPathCache.clear();
+  thumbPathCache.set(src, tp);
+}
+function mountThumb(slot, tp) {
+  if (!tp || !slot.isConnected || slot.querySelector('img')) return;
+  const img = document.createElement('img');
+  img.alt = '';
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.src = fileUrl(tp);
+  slot.classList.remove('with-icon');
+  slot.replaceChildren(img);
+}
+// 分帧挂载：一帧最多 6 张，避免同一帧触发几十张图的解码
+function mountThumbsInFrames(pairs) {
+  let i = 0;
+  const step = () => {
+    for (let n = 0; n < 6 && i < pairs.length; n++, i++) mountThumb(pairs[i][0], pairs[i][1]);
+    if (i < pairs.length) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+async function pumpThumbs() {
+  if (thumbFetching) return;
+  thumbFetching = true;
+  try {
+    while (thumbQueue.length) {
+      const { seq, body, srcs } = thumbQueue.shift();
+      if (seq !== thumbSeq) continue;        // 旧视图留下的批次，直接跳过
+      let map;
+      try { map = await window.api.thumbBatch(srcs); } catch { continue; }
+      if (seq !== thumbSeq) return;          // 视图已切换，丢弃过期结果
+      const wanted = new Set(srcs);
+      for (const src of srcs) rememberThumbPath(src, map && map[src]);
+      const pairs = [];
+      for (const s of body.querySelectorAll('.t-slot[data-thumb]')) {
+        const src = s.getAttribute('data-thumb');
+        if (!wanted.has(src) || !s.isConnected || s.querySelector('img')) continue;
+        const tp = thumbPathCache.get(src);
+        if (tp) pairs.push([s, tp]);
+      }
+      if (pairs.length) mountThumbsInFrames(pairs);
+    }
+  } finally {
+    thumbFetching = false;
+    if (thumbQueue.length) pumpThumbs();     // 切换视图期间堆积的新批次继续消费
+  }
+}
 async function hydrateThumbs(body) {
-  if (thumbSuppress) return;
+  invalidateThumbs();
+  if (thumbSuppress) return;   // 清除缓存后的那次重绘：断开观察器、丢弃在途结果，只回退图标
   if (!body || !window.api || !window.api.thumbBatch) return;
   const slots = Array.from(body.querySelectorAll('.t-slot[data-thumb]'));
   if (!slots.length) return;
-  const mySeq = ++thumbSeq;
-  const srcs = slots.map(s => s.getAttribute('data-thumb'));
-  let map;
-  try { map = await window.api.thumbBatch(srcs); } catch { return; }
-  if (mySeq !== thumbSeq) return;   // 视图已切换，丢弃过期结果
-  slots.forEach(s => {
-    const tp = map && map[s.getAttribute('data-thumb')];
-    if (!tp || !s.isConnected) return;
-    s.classList.remove('with-icon');
-    s.innerHTML = `<img src="${fileUrl(tp)}" alt="">`;
-  });
+  const mySeq = thumbSeq;
+  const cached = [], waiting = new Map();
+  for (const s of slots) {
+    const src = s.getAttribute('data-thumb');
+    if (thumbPathCache.has(src)) cached.push([s, thumbPathCache.get(src)]);
+    else waiting.set(s, src);
+  }
+  if (cached.length) mountThumbsInFrames(cached);
+  if (!waiting.size) return;
+
+  const enqueue = (hit) => {
+    const srcs = [...new Set(hit.map(s => waiting.get(s)).filter(Boolean))];
+    for (const s of hit) waiting.delete(s);
+    for (let i = 0; i < srcs.length; i += THUMB_BATCH)
+      thumbQueue.push({ seq: mySeq, body, srcs: srcs.slice(i, i + THUMB_BATCH) });
+    pumpThumbs();
+  };
+  if (typeof IntersectionObserver === 'undefined') { enqueue([...waiting.keys()]); return; }
+  const io = new IntersectionObserver(entries => {
+    if (mySeq !== thumbSeq) return;
+    const hit = entries.filter(e => e.isIntersecting).map(e => e.target);
+    if (!hit.length) return;
+    for (const s of hit) io.unobserve(s);
+    enqueue(hit);
+  }, { rootMargin: '250px 0px' });
+  thumbObserver = io;
+  for (const s of waiting.keys()) io.observe(s);
 }
 function toast(msg, isError = false) {
   const t = $('#toast');
@@ -931,6 +1020,7 @@ function updateNewCatButton() {
     !state.libData || !!state.libPreviewFile || (state.view !== 'lib' && state.view !== 'cat'));
 }
 function renderCurrentView() {
+  invalidateThumbs();      // 视图切换：断开上一视图的缩略图观察器，丢弃在途结果
   updateNewCatButton();
   switch (state.view) {
     case 'libs': showLibrariesView(); break;
@@ -1084,7 +1174,7 @@ function tagWallChip(t) {
 // 条目多时按比例缩小「相对字号」k，同时把容器物理宽度放大到 680/k（max-width 兜住窄窗口）：
 // 文字的物理大小基本不变，爱心范围却随条目数量变大，因此所有名称都能无重叠地排进去。
 const HEART_K = 2.4, HEART_CX = 50, HEART_CY = 50;
-const HEART_BASE_W = 680;      // 条目很少时的基准宽度（px）
+const HEART_BASE_W = 680;      // 基准宽度（px）；实际宽度 680/k，k>1 时按比例收小
 const HEART_CAPACITY = 1500;   // 0~100 坐标系中，扣掉轮廓与间隙后大致可用的文字面积
 let heartUid = 0;              // 两张墙各生成一份 SVG，渐变 id 必须唯一
 function heartParam(t) {
@@ -1161,14 +1251,57 @@ function heartSvg(uid, kind) {
     <path class="tw-heart-edge" d="${outer}"/>
   </svg>`;
 }
-// 按相对字号系数 k 做一次严格不重叠布局；放不下就返回 null，由外层继续缩小 k
+// 最远点采样：在爱心内反复挑「离已选锚点最远」的点，得到铺满整个爱心的均匀锚点集。
+// 候选先按 3×3 的小方格去重，保证上瓣左右两侧、底部尖端都被覆盖，且不受网格行条纹影响。
+function spreadHeartAnchors(grid, n) {
+  const byCell = new Map();
+  for (const p of grid) {
+    const key = Math.floor(p.x / 3) + ':' + Math.floor(p.y / 3);
+    if (!byCell.has(key)) byCell.set(key, p);
+  }
+  let pool = Array.from(byCell.values());
+  const POOL = 1400;
+  if (pool.length > POOL) {
+    const stride = pool.length / POOL;
+    pool = Array.from({ length: POOL }, (_, j) => pool[Math.floor(j * stride)]);
+  }
+  if (!pool.length) return [];
+  const want = Math.min(n, pool.length);
+  // 第一个锚点取最靠近中心的点，随后按最远点规则向外扩散
+  let start = 0, bestD = Infinity;
+  for (let i = 0; i < pool.length; i++) {
+    const p = pool[i], d = Math.hypot(p.x - 50, (p.y - 55) * 0.9);
+    if (d < bestD) { bestD = d; start = i; }
+  }
+  const chosen = [pool[start]];
+  const dist = pool.map(p => Math.hypot(p.x - pool[start].x, p.y - pool[start].y));
+  dist[start] = -1;
+  while (chosen.length < want) {
+    let bi = -1, bd = -1;
+    for (let i = 0; i < pool.length; i++) if (dist[i] > bd) { bd = dist[i]; bi = i; }
+    if (bi < 0 || bd <= 0) break;
+    const a = pool[bi];
+    chosen.push(a);
+    dist[bi] = -1;
+    for (let i = 0; i < pool.length; i++) {
+      if (dist[i] < 0) continue;
+      const d = Math.hypot(pool[i].x - a.x, pool[i].y - a.y);
+      if (d < dist[i]) dist[i] = d;
+    }
+  }
+  return chosen;
+}
+// 按相对字号系数 k 做一次严格不重叠布局；放不下就返回 null，由外层继续缩小 k。
+// v0.4.9：不再让每个词都去抢「离中心最近的空位」（那样会挤成中轴一条），
+// 而是先给每个词分配一个铺满爱心的锚点，再在锚点附近由近到远找可用位置，
+// 于是名称分布会贴着轮廓铺成与背景同样大小的爱心（含两侧上瓣）。
 function layoutHeartWords(items, k) {
   const step = Math.max(1, Math.min(2, 2 * k));
   const grid = [];
   for (let y = 22; y <= 92; y += step)
     for (let x = 10; x <= 90; x += step)
-      if (heartInside(x, y)) grid.push({ x, y, d: Math.hypot(x - 50, (y - 55) * 0.9) });
-  grid.sort((a, b) => a.d - b.d || a.x - b.x || a.y - b.y);
+      if (heartInside(x, y)) grid.push({ x, y });
+  if (!grid.length) return null;
   const gapX = 0.30 + 0.50 * k, gapY = 0.20 + 0.30 * k;
   const insideBox = (p, hw, hh) =>
     heartInside(p.x - hw, p.y - hh) && heartInside(p.x + hw, p.y - hh) &&
@@ -1177,34 +1310,71 @@ function layoutHeartWords(items, k) {
     const fs = it.fs * k;
     return { hw: tagTextWidthPct(it.name, fs) / 2, hh: Math.max(0.45, fs * 0.58) };
   });
-  // 按 x 分桶：碰撞检测只查候选点所在桶，避免上百个条目时 O(n²) 逐点比较
+  // 按 x 分桶：候选点就近查找 + 碰撞检测都只查邻近桶
   const CELL = 4, maxHW = Math.max(...boxes.map(b => b.hw));
-  const buckets = new Map(), cellOf = x => Math.floor(x / CELL);
+  const cellOf = x => Math.floor(x / CELL);
+  const gridBuckets = new Map();
+  for (const p of grid) {
+    const c = cellOf(p.x);
+    let arr = gridBuckets.get(c);
+    if (!arr) gridBuckets.set(c, arr = []);
+    arr.push(p);
+  }
+  const placedBuckets = new Map();
   const register = (q) => {
     const lo = cellOf(q.x - q.hw - maxHW - gapX), hi = cellOf(q.x + q.hw + maxHW + gapX);
     for (let c = lo; c <= hi; c++) {
-      let arr = buckets.get(c);
-      if (!arr) { arr = []; buckets.set(c, arr); }
+      let arr = placedBuckets.get(c);
+      if (!arr) placedBuckets.set(c, arr = []);
       arr.push(q);
     }
   };
   const collides = (p, b) => {
-    const arr = buckets.get(cellOf(p.x));
+    const arr = placedBuckets.get(cellOf(p.x));
     return !!arr && arr.some(q =>
       Math.abs(q.x - p.x) < q.hw + b.hw + gapX && Math.abs(q.y - p.y) < q.hh + b.hh + gapY);
   };
+  // 取锚点附近、按距离由近到远的候选点；半径逐级放大，避免每个词扫全网格
+  const nearPoints = (a, radius) => {
+    const out = [], r2 = radius * radius;
+    const lo = cellOf(a.x - radius), hi = cellOf(a.x + radius);
+    for (let c = lo; c <= hi; c++) {
+      const arr = gridBuckets.get(c);
+      if (!arr) continue;
+      for (const p of arr) {
+        const dx = p.x - a.x, dy = p.y - a.y, d2 = dx * dx + dy * dy;
+        if (d2 <= r2) out.push({ p, d2 });
+      }
+    }
+    out.sort((u, v) => u.d2 - v.d2 || u.p.y - v.p.y || u.p.x - v.p.x);
+    return out.map(o => o.p);
+  };
+  // 大字号配靠近中心的锚点、小字号配外围锚点：字号规则不变，但整体铺满爱心
+  const anchors = spreadHeartAnchors(grid, items.length);
+  const centerD = p => Math.hypot(p.x - 50, (p.y - 55) * 0.9);
+  anchors.sort((a, b) => centerD(a) - centerD(b) || a.x - b.x || a.y - b.y);
   const pos = new Array(items.length);
   const order = items.map((_, i) => i)
     .sort((a, b) => items[b].fs - items[a].fs || tagCompare(items[a].name, items[b].name));
-  for (const i of order) {
-    const b = boxes[i];
-    const pick = grid.find(p => insideBox(p, b.hw, b.hh) && !collides(p, b));
+  for (let rank = 0; rank < order.length; rank++) {
+    const i = order[rank], b = boxes[i];
+    const a = anchors.length ? anchors[rank % anchors.length] : { x: 50, y: 55 };
+    let pick = null;
+    for (const radius of [7, 14, 28, 55, 110]) {
+      for (const p of nearPoints(a, radius)) {
+        if (insideBox(p, b.hw, b.hh) && !collides(p, b)) { pick = p; break; }
+      }
+      if (pick) break;
+    }
     if (!pick) return null;
     register({ x: pick.x, y: pick.y, hw: b.hw, hh: b.hh });
     pos[i] = pick;
   }
   return { pos, fsList: items.map(it => it.fs * k) };
 }
+// 同一组条目重复渲染时复用布局（仪表盘切换 / 筛选重绘不再重算词云）
+const heartLayoutCache = new Map();
+const HEART_LAYOUT_CACHE_MAX = 24;
 function tagHeartCloud(tags, kind) {
   const counts = tags.map(t => Number(t.groupCount) || 0);
   const max = Math.max(1, ...counts), min = Math.min(...counts);
@@ -1213,19 +1383,36 @@ function tagHeartCloud(tags, kind) {
     name: String(t.name || ''), n: counts[i],
     fs: 2.2 + (counts[i] - min) / span * 3.6   // 2.2~5.8 cqw，拥有该标签的组越多越大
   }));
-  // 先按文字总面积估算所需缩放，再逐次收紧直到「严格无重叠」布局成功
-  const totalArea = items.reduce((s, it) =>
-    s + (tagTextWidthPct(it.name, it.fs) + 1.2) * (it.fs * 1.16 + 0.9), 0);
-  let k = Math.max(0.08, Math.min(1, Math.sqrt(HEART_CAPACITY / Math.max(1, totalArea)) * 0.95));
-  let layout = null;
-  for (let i = 0; i < 14; i++) {
-    layout = layoutHeartWords(items, k);
-    if (layout) break;
-    k *= 0.82;
+  // 布局只取决于名称与字号；SVG 渐变 id 仍在每次渲染时重新生成
+  const cacheKey = items.map(it => it.name + '\u0001' + it.fs.toFixed(3)).join('\u0002');
+  let got = heartLayoutCache.get(cacheKey);
+  if (!got) {
+    const totalArea = items.reduce((s, it) =>
+      s + (tagTextWidthPct(it.name, it.fs) + 1.2) * (it.fs * 1.16 + 0.9), 0);
+    // v0.4.9：k 不再限制在 1 以内，直接按「面积刚够装下」估算。文字物理大小恒为 fs*6.8px，
+    // 而爱心宽度是 680/k，所以 k 越大爱心越小、名称在轮廓里越密（铺满算法本身不变）。
+    // 少量向上试探把爱心收到「刚好装得下」的最小尺寸；条目很多时试探 / 回退更保守，避免布局耗时过长。
+    const big = items.length > 160;
+    let k = Math.max(0.08, Math.min(2.5,
+      Math.sqrt(HEART_CAPACITY / Math.max(1, totalArea)) * (big ? 1.10 : 1.16)));
+    let layout = layoutHeartWords(items, k);
+    const boost = big ? 0 : items.length <= 40 ? 3 : items.length <= 100 ? 2 : 1;
+    for (let i = 0; layout && i < boost; i++) {
+      const k2 = k * 1.06, next = layoutHeartWords(items, k2);
+      if (!next) break;
+      k = k2; layout = next;
+    }
+    // 起点放不下时细粒度回退（旧版一次 ×0.82 会让爱心骤然放大、名称明显变松）
+    const fallback = big ? 0.92 : 0.96, maxRetry = big ? 4 : 8;
+    for (let i = 0; !layout && i < maxRetry; i++) { k *= fallback; layout = layoutHeartWords(items, k); }
+    // 极端情况下的兜底：字号压到最小仍逐个可放（爱心已放大到上限）
+    if (!layout) { k = 0.05; layout = layoutHeartWords(items, k) ||
+      { pos: items.map(() => ({ x: 50, y: 55 })), fsList: items.map(it => it.fs * k) }; }
+    got = { k, layout };
+    if (heartLayoutCache.size >= HEART_LAYOUT_CACHE_MAX) heartLayoutCache.clear();
+    heartLayoutCache.set(cacheKey, got);
   }
-  // 极端情况下的兜底：字号压到最小仍逐个可放（爱心已放大到上限）
-  if (!layout) layout = layoutHeartWords(items, 0.05) ||
-    { pos: items.map(() => ({ x: 50, y: 55 })), fsList: items.map(it => it.fs * 0.05) };
+  const { k, layout } = got;
   const W = Math.min(2200, Math.round(HEART_BASE_W / k));
   const words = items.map((it, i) => {
     const p = layout.pos[i], c = metaTagColor(it.name);
@@ -1421,6 +1608,7 @@ function gotoGroup(g) {
   state.cardSel = null;
   state.libSel = { type: 'group', data: g };
   state.libPreviewFile = null;
+  state.libPageNum = 1;     // 进入一个新组，组内文件从第 1 页开始（不要沿用大类网格的页码）
   clearLibFilters();
   state.view = 'group';
   renderCurrentView();          // 由它统一调用 showGroupPreview（内含 showGroupDetails）
@@ -1642,20 +1830,18 @@ function renderBreadcrumb() {
     if (clickable) span.onclick = onclick;
     bc.appendChild(span);
   };
-  mk('全部文库', state.view !== 'libs', () => { state.libPreviewFile = null; state.view = 'libs'; renderCurrentView(); });
+  mk('全部文库', state.view !== 'libs', () => {
+    state.libPreviewFile = null;
+    state.libPageNum = 1;
+    state.view = 'libs';
+    renderCurrentView();
+  });
 
   // 「全部文库」视图或未进入文库时，只显示根级（数量由旁边的统计文字展示）
   if (state.view === 'libs' || !state.libRoot || !state.libData) return;
   const libName = state.libData.name || '文库';
   mkSep(bc);
-  mk(libName, state.view !== 'lib', () => {
-    state.libSel = null;
-    state.libPreviewFile = null;
-    state.view = 'lib';
-    renderCurrentView();
-    renderLibTree();
-    renderBreadcrumb();
-  });
+  mk(libName, state.view !== 'lib', () => gotoLibraryHome());
 
   if (state.libSel?.type === 'category') {
     mkSep(bc);
@@ -1665,14 +1851,7 @@ function renderBreadcrumb() {
     const cat = state.libData.categories.find(c => c.groups.some(x => x.path === g.path));
     if (cat) {
       mkSep(bc);
-      mk(cat.name, true, () => {
-        state.libSel = { type: 'category', data: cat };
-        state.libPreviewFile = null;
-        state.view = 'cat';
-        renderCurrentView();
-        renderLibTree();
-        renderBreadcrumb();
-      });
+      mk(cat.name, true, () => gotoCategory(cat));
     }
     mkSep(bc);
     mk(g.displayName, false);
@@ -3069,6 +3248,7 @@ $('#btn-new-group').onclick = () => {
     const cat = state.libData.categories.find(c => c.name === catName);
     const g = cat?.groups.find(x => x.path === r.path);
     if (g) {
+      state.libPageNum = 1;
       state.libSel = { type: 'group', data: g };
       showGroupPreview(g, cat);
       showGroupDetails(g);
@@ -3388,6 +3568,7 @@ $('#btn-clear-thumbs').onclick = async () => {
       // 已缓存的图片链接会失效：重绘当前视图让图片回退到图标，
       // 但抑制这一次重绘的缩略图生成，避免「清完又立刻生成一批」。
       if (r && r.ok) {
+        clearThumbPathCache();   // 磁盘缓存已删，渲染层记录的路径也必须一起失效
         thumbSuppress = true;
         try { renderCurrentView(); } finally { thumbSuppress = false; }
       }
@@ -3608,6 +3789,7 @@ async function submitBatchGroups() {
   // 定位到本次归入的大类
   const cat = (state.libData && state.libData.categories || []).find(c => c.name === categoryName);
   if (cat) {
+    state.libPageNum = 1;
     state.libSel = { type: 'category', data: cat };
     state.libPreviewFile = null;
     state.view = 'cat';

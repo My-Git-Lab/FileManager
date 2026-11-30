@@ -625,62 +625,103 @@ async function mapLimit(items, limit, worker) {
   return out;
 }
 
-// 找到 src 所属的已登记文库（用 realpath 比对，防符号链接绕过）
-function thumbOwnerLib(src) {
-  const real = canonicalPath(src);
-  if (!real) return null;
+// v0.4.9：一个 batch 只解析一次注册表与各文库根的 realpath。
+// 以前每张图都会 readRegistry() + 对每个库做一次同步 realpath，一页几十张图时
+// 会产生上百次同步文件调用，堆在主进程里就是明显的卡顿。
+function thumbLibContext() {
   let libs = [];
   try { libs = readRegistry().libraries || []; } catch {}
+  const roots = [];
   for (const lib of libs) {
-    const lr = canonicalPath(lib.path);
-    if (lr && withinRoot(lr, real)) return lib;
+    const real = canonicalPath(lib.path);
+    if (real) roots.push({ lib, real });
   }
+  return roots;
+}
+// 找到 src 所属的已登记文库（用 realpath 比对，防符号链接绕过）
+function thumbOwnerLib(srcReal, roots) {
+  for (const r of roots) if (withinRoot(r.real, srcReal)) return r.lib;
   return null;
+}
+// 结果缓存：命中时跳过 isAllowed / realpath / 注册表 / 哈希与解码，直接返回缓存路径。
+// sig = mtimeMs:size，源文件改动自动失效；清除缓存时用 thumbGen 让在途任务不再写回旧路径。
+const thumbResultCache = new Map();
+const thumbInflight = new Map();
+const THUMB_RESULT_TTL = 5 * 60 * 1000;
+const THUMB_RESULT_MAX = 3000;
+let thumbGen = 0;
+function rememberThumbResult(src, sig, out, gen) {
+  if (gen !== thumbGen) return;
+  if (thumbResultCache.size >= THUMB_RESULT_MAX) thumbResultCache.clear();
+  thumbResultCache.set(src, { sig, out, ts: Date.now() });
 }
 
 // 确保单张缩略图存在并返回其绝对路径；失败返回 null（渲染层据此回退图标）
-async function ensureThumb(src) {
-  if (!isAllowed(src)) return null;
-  const lib = thumbOwnerLib(src);
-  if (!lib) return null;                       // 只有已登记文库里的文件才生成缓存
-  const cat = categorize(path.extname(src));
-  if (cat !== '图片' && cat !== '视频') return null;
+async function ensureThumb(src, roots) {
+  if (typeof src !== 'string' || !src) return null;
   let st;
   try { st = await fs.stat(src); } catch { return null; }
   if (!st.isFile()) return null;
-  const libReal = canonicalPath(lib.path) || lib.path;
-  const srcReal = canonicalPath(src) || src;
-  const rel = relKey(libReal, srcReal);
-  const name = crypto.createHash('sha256').update(rel).digest('hex') + '.jpg';
-  const dir = path.join(lib.path, THUMB_DIR);
-  const out = path.join(dir, name);
-  // 复用：缓存存在、非空、且不早于源文件修改时间
-  try {
-    const ts = await fs.stat(out);
-    if (ts.isFile() && ts.size > 0 && ts.mtimeMs >= st.mtimeMs) return out;
-  } catch {}
-  let ok = false;
-  if (cat === '视频') {
-    // 视频：ffmpeg 抽首帧（内部已处理失败降级）
-    try { await fs.mkdir(dir, { recursive: true }); } catch { return null; }
-    ok = await videoFrameToJpeg(src, out);
-    return ok ? out : null;
-  }
-  // 图片：nativeImage 缩放编码；heic/tiff/损坏文件会返回空图或抛错，统一回退
-  let buf;
-  try {
-    const img = nativeImage.createFromPath(src);
-    if (img.isEmpty()) return null;
-    const small = img.resize({ width: THUMB_EDGE, quality: 'good' });
-    buf = small.toJPEG(75);
-    if (!buf || !buf.length) return null;
-  } catch { return null; }
-  try {
-    await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(out, buf);
-    ok = true;
-  } catch { return null; }
-  return ok ? out : null;
+  const sig = st.mtimeMs + ':' + st.size;
+  const hit = thumbResultCache.get(src);
+  // 缓存里只会有「此前已通过路径校验并成功生成」的条目；缩略图是纯读操作，命中直接复用
+  if (hit && hit.sig === sig && Date.now() - hit.ts < THUMB_RESULT_TTL) return hit.out;
+  const flying = thumbInflight.get(src);
+  if (flying) return flying;                 // 同一路径并发请求合流，避免重复解码同一张大图
+  const gen = thumbGen;
+  const task = (async () => {
+    if (!isAllowed(src)) return null;
+    const srcReal = canonicalPath(src);
+    if (!srcReal) return null;
+    const lib = thumbOwnerLib(srcReal, roots);
+    if (!lib) return null;                     // 只有已登记文库里的文件才生成缓存
+    const cat = categorize(path.extname(src));
+    if (cat !== '图片' && cat !== '视频') return null;
+    const libReal = canonicalPath(lib.path) || lib.path;
+    const rel = relKey(libReal, srcReal);
+    const name = crypto.createHash('sha256').update(rel).digest('hex') + '.jpg';
+    const dir = path.join(lib.path, THUMB_DIR);
+    const out = path.join(dir, name);
+    // 复用：缓存存在、非空、且不早于源文件修改时间
+    try {
+      const ts = await fs.stat(out);
+      if (ts.isFile() && ts.size > 0 && ts.mtimeMs >= st.mtimeMs) return out;
+    } catch {}
+    if (cat === '视频') {
+      // 视频：ffmpeg 抽首帧（内部已处理失败降级）
+      try { await fs.mkdir(dir, { recursive: true }); } catch { return null; }
+      const ok = await videoFrameToJpeg(src, out);
+      return ok ? out : null;
+    }
+    // 图片：优先系统缩略图（Windows / macOS 上异步生成，不必把整张大图读进主进程同步解码）
+    let buf = null;
+    try {
+      if (typeof nativeImage.createThumbnailFromPath === 'function') {
+        const t = await nativeImage.createThumbnailFromPath(src, { width: THUMB_EDGE, height: THUMB_EDGE });
+        if (t && !t.isEmpty()) buf = t.resize({ width: THUMB_EDGE, quality: 'good' }).toJPEG(75);
+      }
+    } catch {}
+    if (!buf || !buf.length) {
+      // 回退整图解码：先让出一次事件循环，避免连续多张大图把主进程卡死
+      await new Promise(r => setImmediate(r));
+      try {
+        const img = nativeImage.createFromPath(src);
+        if (img.isEmpty()) return null;
+        buf = img.resize({ width: THUMB_EDGE, quality: 'good' }).toJPEG(75);
+      } catch { return null; }
+    }
+    if (!buf || !buf.length) return null;      // heic / tiff / 损坏文件统一回退图标
+    try {
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(out, buf);
+    } catch { return null; }
+    return out;
+  })().then(res => {
+    if (res) rememberThumbResult(src, sig, res, gen);
+    return res;
+  }).finally(() => { thumbInflight.delete(src); });
+  thumbInflight.set(src, task);
+  return task;
 }
 
 // 扫描所有文库的缩略图占用（统计弹窗与超限清理共用）
@@ -695,12 +736,12 @@ async function scanThumbTotals() {
     let bytes = 0, n = 0;
     let names = [];
     try { names = await fs.readdir(dir); } catch {}
-    for (const nm of names) {
-      try {
-        const st = await fs.stat(path.join(dir, nm));
-        if (st.isFile()) { bytes += st.size; n++; }
-      } catch {}
-    }
+    // 并发 stat：缓存上千个文件时，逐条串行 await 会让统计弹窗 / 首次限量检查明显变慢
+    const sizes = await mapLimit(names, 32, async nm => {
+      try { const st = await fs.stat(path.join(dir, nm)); return st.isFile() ? st.size : -1; }
+      catch { return -1; }
+    });
+    for (const s of sizes) if (s >= 0) { bytes += s; n++; }
     out.push({ name: lib.name || path.basename(lib.path), path: lib.path, bytes, count: n });
     total += bytes; count += n;
   }
@@ -738,13 +779,15 @@ async function enforceThumbLimit(force) {
 }
 
 // 批量取缩略图：返回 { [源文件绝对路径]: 缩略图绝对路径 | null }
-// 图片很快、视频抽帧较慢，用有限并发（4）兼顾速度与 CPU 占用
+// 图片很快、视频抽帧较慢，用有限并发（4）兼顾速度与 CPU 占用；
+// 整个批次共用一次注册表 / realpath 上下文，重复路径先去重。
 ipcMain.handle('thumb:batch', async (e, srcs) => {
   const out = {};
-  if (!Array.isArray(srcs)) return out;
-  const valid = srcs.filter(s => typeof s === 'string');
-  const results = await mapLimit(valid, 4, src => ensureThumb(src));
-  valid.forEach((src, i) => { out[src] = results[i]; });
+  if (!Array.isArray(srcs) || !srcs.length) return out;
+  const valid = [...new Set(srcs.filter(s => typeof s === 'string' && s))];
+  const roots = thumbLibContext();
+  const results = await mapLimit(valid, 4, src => ensureThumb(src, roots));
+  valid.forEach((src, i) => { out[src] = results[i] || null; });
   await enforceThumbLimit(false);
   return out;
 });
@@ -765,6 +808,8 @@ ipcMain.handle('thumb:clear', async () => {
       await fs.rm(dir, { recursive: true, force: true });
     } catch {}
   }
+  thumbGen++;                  // 让在途的生成任务不再把已删除的缓存路径写回结果缓存
+  thumbResultCache.clear();
   thumbBytes = 0;
   return { ok: true, removed };
 });
