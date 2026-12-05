@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld('api', {
   libMigrate: (oldPath, newParent, asZip) => ipcRenderer.invoke('lib:migrate', { oldPath, newParent, asZip }),
   libImportArchive: (zipPath, parentPath) => ipcRenderer.invoke('lib:importArchive', { zipPath, parentPath }),
   libRemove: (libPath) => ipcRenderer.invoke('lib:remove', libPath),
+  libTrash: (libPath) => ipcRenderer.invoke('lib:trash', libPath),
   libRelocate: (oldPath, newPath) => ipcRenderer.invoke('lib:relocate', { oldPath, newPath }),
   libRename: (kind, target, newName) => ipcRenderer.invoke('lib:rename', { kind, target, newName }),
   libMove: (target, destDir) => ipcRenderer.invoke('lib:move', { target, destDir }),

@@ -13,6 +13,9 @@ const ICONS = {
 const CAT_CHIPS = ['全部', '图片', '视频', '文档', '音频', '压缩包', '其他'];
 // 「最新添加」保留的记录条数（本地 localStorage，只存记录、不动文件）
 const RECENT_MAX = 15;
+// v0.4.10：文本预览字号（px），可放大 / 缩小并记忆
+const TEXT_FONT_MIN = 10, TEXT_FONT_MAX = 32, TEXT_FONT_STEP = 2;
+const TEXT_FONT_DEFAULT = 13;
 
 // ---------- 全局状态 ----------
 const state = {
@@ -55,6 +58,11 @@ const state = {
   libCatFilter: '全部',         // 文库内类型筛选
   libPageNum: 1,                // 大类组网格当前页
   libPreviewFile: null,         // 正在预览的文件（组内或搜索结果）
+  // 文本预览字号（px）：放大 / 缩小按钮调整，跨会话保留
+  textFontSize: (() => {
+    const n = Number(localStorage.getItem('fm_text_font_size'));
+    return Number.isFinite(n) && n >= TEXT_FONT_MIN && n <= TEXT_FONT_MAX ? n : TEXT_FONT_DEFAULT;
+  })(),
   // 左侧功能导航当前区块：dashboard 仪表盘 | workbench 文库操作 | search 搜索 | records 记录
   // 每次启动都从「文库操作」开始，不记忆上次选择
   section: 'workbench',
@@ -1021,6 +1029,7 @@ function updateNewCatButton() {
 }
 function renderCurrentView() {
   invalidateThumbs();      // 视图切换：断开上一视图的缩略图观察器，丢弃在途结果
+  showTextFontButtons(false);   // 网格 / 卡片视图没有文本预览
   updateNewCatButton();
   switch (state.view) {
     case 'libs': showLibrariesView(); break;
@@ -1679,8 +1688,40 @@ function stepPreview(delta) {
   updateNavButtons();
 }
 
+// ---------- 文本预览字号（v0.4.10） ----------
+// 用 :root 上的自定义属性统一控制 .preview-text，切换文件 / 重新渲染都会自动生效。
+function applyTextFontSize() {
+  const px = state.textFontSize;
+  document.documentElement.style.setProperty('--fm-text-font-size', px + 'px');
+  localStorage.setItem('fm_text_font_size', String(px));
+  const zin = $('#btn-text-zoom-in'), zout = $('#btn-text-zoom-out');
+  if (!zin || !zout) return;
+  zin.disabled = px >= TEXT_FONT_MAX;
+  zout.disabled = px <= TEXT_FONT_MIN;
+  const tip = `当前 ${px}px（可调范围 ${TEXT_FONT_MIN}~${TEXT_FONT_MAX}px）`;
+  zin.title = '放大文本字号 · ' + tip;
+  zout.title = '缩小文本字号 · ' + tip;
+}
+function showTextFontButtons(on) {
+  const zin = $('#btn-text-zoom-in'), zout = $('#btn-text-zoom-out');
+  if (!zin || !zout) return;
+  zin.classList.toggle('hidden', !on);
+  zout.classList.toggle('hidden', !on);
+}
+function stepTextFontSize(delta) {
+  const next = Math.min(TEXT_FONT_MAX, Math.max(TEXT_FONT_MIN, state.textFontSize + delta));
+  if (next === state.textFontSize) return;
+  state.textFontSize = next;
+  applyTextFontSize();
+  toast(`文本字号：${next}px`);
+}
+$('#btn-text-zoom-in').onclick = () => stepTextFontSize(TEXT_FONT_STEP);
+$('#btn-text-zoom-out').onclick = () => stepTextFontSize(-TEXT_FONT_STEP);
+applyTextFontSize();
+
 // ---------- 阅览区预览 ----------
 function clearPreview() {
+  showTextFontButtons(false);
   $('#preview-name').textContent = '未选择文库内容';
   $('#btn-open-external').classList.add('hidden');
   $('#btn-new-lib-inline').classList.add('hidden');
@@ -1697,6 +1738,7 @@ function clearPreview() {
 }
 function showPreview(e) {
   updateFileNavButtons();
+  showTextFontButtons(false);          // 只有文本文件才显示字号按钮
   $('#btn-new-cat-inline').classList.add('hidden');
   $('#preview-name').textContent = e.name;
   const body = $('#preview-body');
@@ -1752,6 +1794,7 @@ function showPreview(e) {
     openBtn.classList.add('hidden');
   } else if (isTextFile(e.name)) {
     body.innerHTML = '<div class="preview-text">加载中…</div>';
+    showTextFontButtons(true);
     openBtn.classList.add('hidden');
     window.api.readText(e.path).then(r => {
       const box = $('.preview-text');
@@ -2085,14 +2128,13 @@ const OPS_HTML = `<div class="tile-ops">
   <span data-op="move" title="迁移">移</span>
   <span data-op="del" title="删除">删</span>
 </div>`;
-// 组卡片：在三个通用操作之外，再加三个标签操作
+// 组卡片：只保留三个通用悬浮操作（v0.4.10 起）。
+// 「加标 / 改标 / 删标」改为只在右键菜单与右侧「编辑信息」中提供，
+// 标签系统与各功能本身不变，这里只是不再在鼠标悬浮时显示这三个按钮。
 const GROUP_OPS_HTML = `<div class="tile-ops group-ops">
   <span data-op="rename" title="重命名">改</span>
   <span data-op="move" title="迁移">移</span>
   <span data-op="del" title="删除">删</span>
-  <span data-op="tag-add" title="添加标签">加标</span>
-  <span data-op="tag-rename" title="修改标签">改标</span>
-  <span data-op="tag-del" title="删除标签">删标</span>
 </div>`;
 function cardDataAttr(kind, path, name) {
   return ` data-kind="${kind}" data-path="${escapeHtml(path)}" data-name="${escapeHtml(name || '')}"`;
@@ -2150,12 +2192,14 @@ $('#preview-body').addEventListener('click', (e) => {
     if (op === 'rename') opRename(t);
     else if (op === 'move') opMove(t);
     else if (op === 'del') opDelete(t);
+    // 标签三项：组卡片的悬浮按钮已移除，右键菜单直接调用下面的函数；
+    // 这些分支保留，功能本身不变，将来若恢复悬浮按钮也无需改这里
     else if (op === 'tag-add') opTagAdd(t);
     else if (op === 'tag-rename') opTagRename(t);
     else if (op === 'tag-del') opTagDelete(t);
     return;
   }
-  if (e.target.closest('button')) return;      // 分页等按钮不参与选中
+  if (e.target.closest('button, input')) return;   // 分页按钮 / 跳页输入框不参与选中
   const card = e.target.closest('[data-kind]');
   if (card) { selectCard(card.dataset.kind, card.dataset.path); return; }
   clearCardSel();                              // 点空白处：取消选中
@@ -2202,31 +2246,58 @@ async function opMove(t) {
 async function opDelete(t) {
   const label = KIND_LABEL[t.kind] || '项目';
   if (t.kind === 'lib') {
-    showModal(`删除${label}`, `<div class="hint">确定把文库「<b>${escapeHtml(t.name)}</b>」从列表中移除吗？<br><br>
-      为安全起见，<b>磁盘上的文件不会被删除</b>，只是不再登记在本程序里；以后可以重新「新建」并指向该目录找回。</div>`, async () => {
-      const r = await window.api.libRemove(t.path);
-      if (r.error) { toast(r.error, true); return; }
-      toast('已移出列表');
+    // v0.4.10：文库删除与大类 / 组 / 文件一致，整个目录进系统回收站，而不是只移出列表
+    showModal(`删除${label}`, `<div class="hint">确定删除文库「<b>${escapeHtml(t.name)}</b>」吗？<br><br>
+      整个文库文件夹（文件、账本、标签、缩略图缓存）会被移入<b>系统回收站</b>，同时从文库列表中移除，需要时可以还原。<br>
+      <span style="display:block;margin-top:8px;word-break:break-all;color:var(--text-sub)">${escapeHtml(t.path)}</span></div>`, async () => {
+      const r = await window.api.libTrash(t.path);
+      if (r.error) { toast(r.error, true); return true; }
+      const msg = r.missing ? '文库目录已不存在，已从列表中移除' : '已删除，可在回收站还原';
+      // 删的是当前文库时，内存状态与本地「上次使用的文库」一起清掉，避免指向回收站里的目录
+      if (state.libRoot && String(state.libRoot).toLowerCase() === String(t.path).toLowerCase()) {
+        state.libRoot = null;
+        localStorage.removeItem('fm_lib_root');
+        state.libData = null;
+        state.libSel = null;
+        state.libPreviewFile = null;
+        state.cardSel = null;
+        state.libPageNum = 1;
+        clearLibFilters();
+      }
       await loadLibList();
+      if (state.libRoot) await loadLibrary(true);
       state.view = 'libs';
       showLibrariesView();
-    }, '移出列表');
+      renderLibTree();
+      renderBreadcrumb();
+      updateFileNavButtons();
+      if (r.backup) {
+        // 系统回收站不可用时主进程会退到备份区并回报真实落点，必须明确告知；
+        // return true 让外层不要把这个提示弹窗立刻关掉。
+        showModal('已移到备份区', `<div class="hint">系统回收站不可用，文库<b>没有被销毁</b>，已移到：<br><br>
+          <code>${escapeHtml(r.backup)}</code><br><br>需要时可从这个位置手动还原。</div>`,
+          () => {}, '知道了', null, { noFocus: true });
+        return true;
+      }
+      toast(msg);
+    }, '删除');
     return;
   }
   showModal(`删除${label}`, `<div class="hint">确定删除「<b>${escapeHtml(t.name)}</b>」吗？<br><br>
     内容会被移入<b>系统回收站</b>，需要时可以还原。</div>`, async () => {
     const r = await window.api.trash([t.path]);
     if (r.failed && r.failed.length) { toast('删除失败：' + r.failed[0].reason, true); return; }
+    await refreshAfterOp(t);
     if (r.backups && r.backups.length) {
       // 系统回收站不可用时主进程会把文件挪到备份区并回报真实落点，
       // 这里必须明确告知，不能再说「已移入回收站」。
+      // return true 让外层不要把这个提示弹窗立刻关掉。
       showModal('已移到备份区', `<div class="hint">系统回收站不可用，文件<b>没有被销毁</b>，已移到：<br><br>
         <code>${escapeHtml(r.backups[0].backup)}</code><br><br>需要时可从这个位置手动还原。</div>`,
         () => {}, '知道了', null, { noFocus: true });
-    } else {
-      toast('已删除，可在回收站还原');
+      return true;
     }
-    await refreshAfterOp(t);
+    toast('已删除，可在回收站还原');
   }, '删除');
 }
 
@@ -2547,14 +2618,17 @@ function bindChipPager(rootEl, prefix, getPage, setPage, rerender) {
 
 // 分页条：四个层级共用同一段 HTML 与翻页逻辑，保证排版与文案一致。
 // ids/get/set 可选；不传则沿用文库层级默认的 pg-* 与 state.libPageNum。
+// v0.4.10：新增「跳至 N 页」，组卡片很多时可直接输入页码跳转。
 function pagerHTML(page, pages, ids) {
   if (pages <= 1) return '';
   const prevId = (ids && ids.prev) || 'pg-prev';
   const nextId = (ids && ids.next) || 'pg-next';
-  return `<div class="pager">
+  return `<div class="pager" data-pages="${pages}">
       <button id="${prevId}"${page <= 1 ? ' disabled' : ''}>上一页</button>
       <span>第 ${page} / ${pages} 页</span>
       <button id="${nextId}"${page >= pages ? ' disabled' : ''}>下一页</button>
+      <span class="pager-jump">跳至 <input type="number" class="pg-jump-input" min="1" max="${pages}" step="1" value="${page}" aria-label="跳转到指定页码" title="输入页码后回车或点「跳转」"> 页
+        <button type="button" class="pg-jump-btn">跳转</button></span>
     </div>`;
 }
 function bindPager(body, rerender, opts) {
@@ -2567,10 +2641,35 @@ function bindPager(body, rerender, opts) {
   if (prev) prev.onclick = () => { set(get() - 1); rerender(); };
   const next = body.querySelector('#' + nextId);
   if (next) next.onclick = () => { set(get() + 1); rerender(); };
+  // 指定跳页：页码范围从 data-pages 读取，无需改各视图的调用方式
+  const pager = body.querySelector('.pager[data-pages]');
+  const jumpInput = pager && pager.querySelector('.pg-jump-input');
+  const jumpBtn = pager && pager.querySelector('.pg-jump-btn');
+  if (!pager || !jumpInput || !jumpBtn) return;
+  const pages = Number(pager.dataset.pages) || 1;
+  const jump = () => {
+    const raw = String(jumpInput.value || '').trim();
+    const n = Number(raw);
+    if (!raw || !Number.isInteger(n) || n < 1 || n > pages) {
+      toast(`请输入 1 ~ ${pages} 之间的页码`, true);
+      jumpInput.value = String(get());
+      jumpInput.focus();
+      jumpInput.select();
+      return;
+    }
+    if (n === get()) return;              // 没变就不用重绘
+    set(n);
+    rerender();
+  };
+  jumpBtn.onclick = jump;
+  jumpInput.onkeydown = (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); jump(); }
+  };
 }
 
 function showLibrariesView() {
   state.view = 'libs';
+  showTextFontButtons(false);
   $('#btn-new-lib-inline').classList.remove('hidden');
   updateNewCatButton();
   $('#btn-open-external').classList.add('hidden');

@@ -349,7 +349,7 @@ button { font-family: inherit; }
 .tile-ops span:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
 .tile-ops span[data-op="del"]:hover { background: var(--danger); border-color: var(--danger); }
 
-/* ---- 组卡片：6 个操作分 2 排 × 3 列，做成卡片底部的操作条，不再挤在一行 ---- */
+/* ---- 组卡片：3 个通用操作一排，做成卡片底部的操作条（v0.4.10 起不再显示标签三项） ---- */
 .group-ops {
   left: 6px; right: 6px; bottom: 6px;
   display: none;
@@ -532,7 +532,8 @@ button { font-family: inherit; }
 #preview-actions { display: flex; gap: 6px; flex: 0 0 auto; }
 #btn-open-external, #btn-fullscreen, #btn-nav-back,
 #btn-nav-forward, #btn-new-lib-inline, #btn-new-cat-inline,
-#btn-prev-file, #btn-next-file {
+#btn-prev-file, #btn-next-file,
+#btn-text-zoom-in, #btn-text-zoom-out {
   padding: 5px 12px;
   font-size: var(--fs-base);
   border: 1px solid var(--border);
@@ -542,12 +543,15 @@ button { font-family: inherit; }
   color: var(--text);
   white-space: nowrap;
 }
+#btn-text-zoom-in, #btn-text-zoom-out { padding: 5px 9px; }
 #btn-open-external:hover, #btn-fullscreen:hover,
 #btn-nav-back:hover, #btn-nav-forward:hover,
 #btn-new-lib-inline:hover, #btn-new-cat-inline:hover,
-#btn-prev-file:hover, #btn-next-file:hover { background: var(--hover); }
+#btn-prev-file:hover, #btn-next-file:hover,
+#btn-text-zoom-in:hover:not(:disabled), #btn-text-zoom-out:hover:not(:disabled) { background: var(--hover); }
 #btn-nav-back:disabled, #btn-nav-forward:disabled,
-#btn-prev-file:disabled, #btn-next-file:disabled {
+#btn-prev-file:disabled, #btn-next-file:disabled,
+#btn-text-zoom-in:disabled, #btn-text-zoom-out:disabled {
   opacity: .4; cursor: default; background: var(--panel);
 }
 
@@ -641,7 +645,8 @@ button { font-family: inherit; }
   border-radius: 8px;
   padding: 14px 16px;
   font-family: "JetBrains Mono", Consolas, "Courier New", monospace;
-  font-size: var(--fs-base);
+  /* v0.4.10：由右上角「放大 / 缩小」按钮写入 --fm-text-font-size，默认沿用正文基准 */
+  font-size: var(--fm-text-font-size, var(--fs-base));
   line-height: 1.7;
   white-space: pre-wrap;
   word-break: break-word;
@@ -898,6 +903,20 @@ button { font-family: inherit; }
 }
 .pager button:hover:not(:disabled) { background: var(--hover); }
 .pager button:disabled { opacity: .4; cursor: default; }
+/* v0.4.10 指定跳页：输入页码后回车或点「跳转」 */
+.pager-jump {
+  display: inline-flex; align-items: center; gap: 5px;
+  color: var(--text-sub); font-size: var(--fs-sm); white-space: nowrap;
+}
+.pager-jump .pg-jump-input {
+  width: 58px; padding: 3px 6px; text-align: center;
+  border: 1px solid var(--border); border-radius: 6px;
+  background: var(--panel); color: var(--text); font-size: var(--fs-sm);
+  -moz-appearance: textfield;
+}
+.pager-jump .pg-jump-input::-webkit-outer-spin-button,
+.pager-jump .pg-jump-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.pager-jump .pg-jump-btn { padding: 4px 10px; }
 /* 紧凑分页条：标签 / 作者候选列表（每页 25 个）与搜索条件候选 */
 .pager.chip-pager { gap: 8px; padding: 6px 0 2px; font-size: var(--fs-sm); }
 .pager.chip-pager button { padding: 2px 9px; font-size: var(--fs-xs); }

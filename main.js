@@ -1657,6 +1657,7 @@ ipcMain.handle('lib:list', async () => {
 });
 
 // 移除文库登记（只从注册表里删掉，不删磁盘上的任何文件）
+// v0.4.10 起仅用于「文库已丢失」时的清理；正常删除走 lib:trash。
 ipcMain.handle('lib:remove', async (e, libPath) => {
   try {
     const reg = readRegistry();
@@ -1665,6 +1666,51 @@ ipcMain.handle('lib:remove', async (e, libPath) => {
     writeRegistry(reg);
     return { ok: true, removed: before - reg.libraries.length };
   } catch (err) { return { error: err.message }; }
+});
+
+// 删除文库（v0.4.10）：与大类 / 组 / 文件保持一致，整个文库文件夹移入系统回收站，再取消登记。
+// 只接受「已登记文库」的根路径，渲染层不能拿它当任意目录删除接口。
+ipcMain.handle('lib:trash', async (e, libPath) => {
+  if (typeof libPath !== 'string' || !libPath.trim()) return { error: '文库路径无效' };
+  let reg;
+  try { reg = readRegistry(); } catch (err) { return { error: err.message }; }
+  const libs = Array.isArray(reg.libraries) ? reg.libraries : [];
+  if (!libs.some(l => l.path === libPath)) return { error: '该文库未登记，已取消删除' };
+  if (!isAllowed(libPath)) return { error: '无权访问该目录' };
+  const real = canonicalPath(libPath);
+  if (!real) return { error: '无法解析文库路径' };
+  // 防误删：磁盘根目录、用户主目录 / 程序目录（及其祖先）、以及包含其他已登记文库的目录一律拒绝
+  if (path.resolve(real) === path.resolve(path.parse(real).root))
+    return { error: '不能把磁盘根目录移入回收站' };
+  const protectedDirs = [os.homedir(), app.getAppPath(), app.getPath('userData')];
+  if (protectedDirs.some(d => withinRoot(real, canonicalPath(d) || d)))
+    return { error: '该文库目录包含用户主目录或程序目录，已取消删除' };
+  if (libs.some(l => l.path !== libPath && withinRoot(real, canonicalPath(l.path) || l.path)))
+    return { error: '该目录下还包含其他已登记文库，已取消删除' };
+  let st;
+  try { st = await fs.stat(libPath); }
+  catch (err) {
+    // 目录已经不在（换电脑 / 手工搬走）：磁盘上没东西可移入回收站，退化为「仅移出列表」
+    if (err.code === 'ENOENT') {
+      reg.libraries = libs.filter(l => l.path !== libPath);
+      writeRegistry(reg);
+      return { ok: true, missing: true };
+    }
+    return { error: err.message };
+  }
+  if (!st.isDirectory()) return { error: '文库路径不是文件夹，已取消删除' };
+  let backup;
+  try { backup = await trashPath(libPath); }
+  catch (err) { return { error: err.message }; }
+  reg.libraries = libs.filter(l => l.path !== libPath);
+  try { writeRegistry(reg); }
+  catch (err) { return { error: '文库已移入回收站，但更新登记失败：' + err.message }; }
+  // 缩略图缓存指向的是已移走的目录，一并失效，避免复用旧路径；
+  // 缓存总量统计也要重新算，否则会按删除前的占用去清理其他文库的缓存
+  thumbGen++;
+  thumbResultCache.clear();
+  thumbBytes = -1;
+  return { ok: true, backup };
 });
 
 // 新建文库：在指定路径下创建同名文件夹 + 默认大类
