@@ -85,6 +85,12 @@ async function collectZipEntries(root, excludeFile) {
 async function createZip(srcDir, outFile, onProgress) {
   await fsp.mkdir(path.dirname(outFile), { recursive: true });
   const entries = await collectZipEntries(srcDir, outFile);
+  return writeZipFile(entries, outFile, onProgress);
+}
+// 把一组已收集的条目写成一个「完整、独立可读」的 ZIP：分卷时每卷各调一次。
+// 每个文件条目都完整落在某一卷里（不切开单个文件），因此任意一卷都能被常见解压工具打开。
+async function writeZipFile(entries, outFile, onProgress) {
+  await fsp.mkdir(path.dirname(outFile), { recursive: true });
   const fh = await fsp.open(outFile, 'w');
   const pos = { v: 0 };
   const writeBuf = async (buf) => {
@@ -179,6 +185,124 @@ async function createZip(srcDir, outFile, onProgress) {
   }
   await fh.close();
   return { entries: entries.length, size: pos.v };
+}
+
+// ---------- 分卷压缩（大文库） ----------
+// 卷名：<库名>.part001.zip、<库名>.part002.zip …，外加 <库名>.parts.json 清单。
+// 每卷都是完整、独立可读的 ZIP：文件条目整条落在某一卷里，不切开单个文件，
+// 因此任意一卷都能被常见解压工具打开；转入时把各卷依次解压到同一目录即可拼回文库。
+// 按「原始大小」预估分组（压缩后通常更小）；单个文件本身超过 splitSize 时独占一卷。
+// 只分出一组时仍写传统的 <库名>.zip，与旧版「转入」完全兼容。
+const SPLIT_MANIFEST_RE = /\.parts\.json$/i;
+const SPLIT_PART_RE = /^(.*)\.part(\d+)\.zip$/i;
+
+function splitBaseName(outFile) {
+  return path.basename(outFile, path.extname(outFile) || '.zip');
+}
+
+async function createSplitZip(srcDir, outFile, splitSize, onProgress) {
+  await fsp.mkdir(path.dirname(outFile), { recursive: true });
+  const entries = await collectZipEntries(srcDir, outFile);
+  const groups = [];
+  let cur = [], curSize = 0;
+  for (const e of entries) {
+    const sz = e.isDir ? 0 : e.size;
+    if (cur.length && curSize + sz > splitSize) { groups.push(cur); cur = []; curSize = 0; }
+    cur.push(e);
+    curSize += sz;
+  }
+  if (cur.length) groups.push(cur);
+  if (!groups.length) groups.push([]);          // 空文库也产出一个空包
+  if (groups.length === 1) {
+    const r = await writeZipFile(groups[0], outFile, onProgress);
+    return { split: false, entries: r.entries, size: r.size, path: outFile, parts: 1 };
+  }
+  const dir = path.dirname(outFile), base = splitBaseName(outFile);
+  const names = groups.map((_, i) => `${base}.part${String(i + 1).padStart(3, '0')}.zip`);
+  const manifestPath = path.join(dir, `${base}.parts.json`);
+  for (const p of [...names.map(n => path.join(dir, n)), manifestPath]) {
+    if (fs.existsSync(p)) throw new Error('目标位置已存在同名文件：' + p);
+  }
+  const written = [];
+  try {
+    const parts = [];
+    let done = 0;
+    for (let i = 0; i < groups.length; i++) {
+      const p = path.join(dir, names[i]);
+      written.push(p);
+      const r = await writeZipFile(groups[i], p);
+      parts.push({ file: names[i], entries: r.entries, size: r.size });
+      done += groups[i].length;
+      if (onProgress) onProgress(done, entries.length);
+    }
+    const manifest = {
+      format: 'fm-lib-split', version: 1, name: base,
+      createdAt: Date.now(), splitSize,
+      totalEntries: entries.length,
+      totalBytes: entries.reduce((s, e) => s + (e.isDir ? 0 : e.size), 0),
+      parts
+    };
+    await fsp.writeFile(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+    written.push(manifestPath);
+    return {
+      split: true, entries: entries.length,
+      size: parts.reduce((s, p) => s + p.size, 0),
+      parts: parts.length, path: manifestPath, manifest
+    };
+  } catch (err) {
+    // 失败不能留下半套分卷，否则「转入」会误以为卷齐全
+    for (const p of written) await fsp.rm(p, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+// 给「转入」用的分卷识别：可传 .parts.json 清单、任一分卷 .zip，或普通单卷 .zip。
+// 返回 { name, parts:[绝对路径], manifest }；普通单卷返回 null；清单异常时抛错。
+async function resolveSplitParts(zipPath) {
+  const dir = path.dirname(zipPath), file = path.basename(zipPath);
+  let manifestPath = null;
+  if (SPLIT_MANIFEST_RE.test(file)) manifestPath = zipPath;
+  else {
+    const m = file.match(SPLIT_PART_RE);
+    if (!m) return null;
+    const candidate = path.join(dir, m[1] + '.parts.json');
+    if (fs.existsSync(candidate)) manifestPath = candidate;
+  }
+  if (manifestPath) {
+    let mf;
+    try { mf = JSON.parse(await fsp.readFile(manifestPath, 'utf8')); }
+    catch { throw new Error('分卷清单无法读取：' + manifestPath); }
+    if (!mf || mf.format !== 'fm-lib-split' || !Array.isArray(mf.parts) || !mf.parts.length)
+      throw new Error('不是有效的文库分卷清单');
+    if (mf.parts.length > 10000) throw new Error('分卷数量异常，已拒绝导入');
+    const parts = [];
+    for (const p of mf.parts) {
+      const n = String((p && p.file) || '');
+      // 清单来自别人：只允许纯文件名，杜绝借清单读同目录之外的路径
+      if (!n || n !== path.basename(n) || /[\\/]/.test(n))
+        throw new Error('分卷清单里有非法文件名，已拒绝导入');
+      const abs = path.join(dir, n);
+      let st;
+      try { st = await fsp.stat(abs); } catch { throw new Error('缺少分卷文件：' + n); }
+      if (!st.isFile()) throw new Error('分卷不是文件：' + n);
+      if (p.size != null && Number(p.size) !== st.size)
+        throw new Error('分卷大小与清单不符：' + n);
+      parts.push(abs);
+    }
+    const name = String(mf.name || path.basename(manifestPath, '.parts.json'));
+    if (!name || /[\\/]/.test(name)) throw new Error('分卷清单里的文库名非法');
+    return { name, parts, manifest: manifestPath };
+  }
+  // 清单丢失时也能从任一分卷推断同套卷：同前缀 + 按编号排序
+  const prefix = file.match(SPLIT_PART_RE)[1];
+  const found = [];
+  for (const n of await fsp.readdir(dir)) {
+    const mm = n.match(SPLIT_PART_RE);
+    if (mm && mm[1] === prefix) found.push({ n, seq: Number(mm[2]) });
+  }
+  found.sort((a, b) => a.seq - b.seq || a.n.localeCompare(b.n));
+  if (found.length > 10000) throw new Error('分卷数量异常，已拒绝导入');
+  return { name: prefix, parts: found.map(x => path.join(dir, x.n)), manifest: null };
 }
 
 // ---------- 读 ZIP 中央目录 ----------
@@ -300,8 +424,9 @@ function safeEntryName(name) {
 // ---------- 解压 ----------
 // 返回实际写出的文件数；压缩包来自别人，因此每一步都做校验，失败时由调用方清理目标目录。
 async function extractZip(zipPath, destDir, opts = {}) {
-  const maxBytes = opts.maxBytes || 50 * 1024 * 1024 * 1024;  // 50GB 解压上限，防压缩包炸弹
-  const maxFiles = opts.maxFiles || 50000;
+  // 大文库（>50GB）是正常用例，上限放宽到 2TB；仍保留总量 / 文件数上限防压缩包炸弹
+  const maxBytes = opts.maxBytes || 2 * 1024 * 1024 * 1024 * 1024;
+  const maxFiles = opts.maxFiles || 500000;
   const { entries, fh, fileSize } = await readZipEntries(zipPath);
   try {
     const usable = [];
@@ -321,7 +446,7 @@ async function extractZip(zipPath, destDir, opts = {}) {
     // 兼容「整个文库文件夹被压缩」的情况：若所有文件条目都挂在同一个顶层目录下，剥掉这一层
     const fileEntries = usable.filter(e => !e.isDir);
     let strip = 0;
-    if (fileEntries.length && fileEntries.every(e => e.segs.length > 1 && e.segs[0] === fileEntries[0].segs[0])) {
+    if (opts.stripRoot !== false && fileEntries.length && fileEntries.every(e => e.segs.length > 1 && e.segs[0] === fileEntries[0].segs[0])) {
       strip = 1;
     }
     const root = path.resolve(destDir);
@@ -373,4 +498,4 @@ async function extractZip(zipPath, destDir, opts = {}) {
   }
 }
 
-module.exports = { createZip, extractZip, readZipEntries, safeEntryName };
+module.exports = { createZip, createSplitZip, resolveSplitParts, extractZip, readZipEntries, safeEntryName };

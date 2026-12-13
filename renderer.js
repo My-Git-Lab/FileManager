@@ -86,22 +86,13 @@ function escapeHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
-// 颜色白名单：主进程落盘时已过滤一遍，这里再兜一层（账本可能由旧版本写出）。
-// 非法值一律按标签名重新分配，绝不让账本里的字符串直接进 style 属性。
-function safeTagColor(c, name) {
-  const s = String(c == null ? '' : c).trim();
-  const hex = s.startsWith('#') ? s.slice(1) : '';
-  return /^[0-9a-fA-F]+$/.test(hex) && [3, 4, 6, 8].includes(hex.length) ? s : metaTagColor(name);
-}
+// v0.4.11 起标签统一暖粉（与 styles.css 的 --tag-wall-color 一致）：
+// 账本里旧的多色字段一律忽略，渲染层也不再把颜色字符串插进 style 属性。
+const TAG_COLOR = '#ff9fd6';
+function safeTagColor(c, name) { return TAG_COLOR; }
 // ---------- 维护信息：只属于「组」（作者 / 标签） ----------
 // v0.4.2 起文库 / 大类 / 文件都不再拥有维护信息，也没有继承关系：
 // 账本 meta 只存组级键，组的作者 / 标签即为组内文件的作者 / 标签。
-const META_TAG_COLORS = ['#e74c3c', '#e67e22', '#d4a017', '#2ecc71', '#1abc9c', '#3498db', '#9b59b6', '#e91e63'];
-function metaTagColor(name) {
-  let h = 0;
-  for (const c of String(name)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return META_TAG_COLORS[h % META_TAG_COLORS.length];
-}
 function ownMeta(rel) {
   const mm = state.libData && state.libData.meta ? state.libData.meta : null;
   return (mm && mm[rel || '']) || { author: [], tags: [] };
@@ -137,7 +128,7 @@ function metaListHTML(list) {
 function metaTagsHTML(tags) {
   if (!tags.length) return '<span class="meta-empty">空</span>';
   return `<span class="detail-tags">${tags.map(x =>
-    `<span class="tag-chip mini" style="--tag-c:${safeTagColor(x.color, x.name)}">${escapeHtml(x.name)}</span>`
+    `<span class="tag-chip mini">${escapeHtml(x.name)}</span>`
   ).join('')}</span>`;
 }
 // 组维护信息：作者 + 标签两行（无来源、无继承标记）
@@ -181,7 +172,7 @@ async function refreshTagBanks() {
 function tagBankChipHTML(t, selected) {
   const libs = (t.libs || []).join('、');
   return `<span class="tag-chip tb-chip${selected ? ' active' : ''}" data-tb="${escapeHtml(t.name)}" `
-    + `style="--tag-c:${metaTagColor(t.name)}" title="${escapeHtml(libs ? '来自：' + libs : '已有标签')}">`
+    + `title="${escapeHtml(libs ? '来自：' + libs : '已有标签')}">`
     + `${escapeHtml(t.name)}</span>`;
 }
 function tagBankSectionHTML(query, hint) {
@@ -656,7 +647,7 @@ async function pickFilesSafe() {
   } catch {}
   return inlinePickFiles();
 }
-// 「转入」专用：优先用系统对话框（带 .zip 过滤），不可用时回退内置选择器并挑出 zip
+// 「转入」专用：优先用系统对话框（列 .zip / .parts.json），不可用时回退内置选择器
 async function pickArchiveSafe() {
   try {
     if (typeof window.api.pickArchive === 'function') {
@@ -665,8 +656,9 @@ async function pickArchiveSafe() {
     }
   } catch {}
   const files = await pickFilesSafe();
-  const hit = (files || []).find(p => /\.zip$/i.test(p));
-  if (!hit) { toast('请选择 .zip 格式的文库副本压缩包', true); return null; }
+  const hit = (files || []).find(p => /\.zip$/i.test(p)) ||
+              (files || []).find(p => /\.parts\.json$/i.test(p));
+  if (!hit) { toast('请选择 .zip 分卷或 .parts.json 分卷清单', true); return null; }
   return hit;
 }
 // 多选文件夹（「批量添加（组）」用）：系统对话框可一次挑多个，失败则回退内置多选
@@ -883,20 +875,17 @@ async function runAdvSearch() {
 }
 
 // 标签 / 作者附加条件控件：勾选后展开，点选候选或输入后回车加入（多选 = 同时满足）
-function chipSelectedHTML(names, kind, colorMap) {
+function chipSelectedHTML(names, kind) {
   if (!names.length) return '<span class="hint">尚未选择</span>';
-  return names.map(n => {
-    const color = colorMap && colorMap[n] ? `style="--tag-c:${safeTagColor(colorMap[n], n)}"` : '';
-    return `<span class="tag-chip active" data-remove="${escapeHtml(n)}" data-kind="${kind}" ${color}>${escapeHtml(n)} ✕</span>`;
-  }).join('');
+  return names.map(n =>
+    `<span class="tag-chip active" data-remove="${escapeHtml(n)}" data-kind="${kind}">${escapeHtml(n)} ✕</span>`).join('');
 }
 function candidateHTML(entries, selected, kind) {
   if (!entries.length) return '<span class="hint">暂无跨库候选</span>';
   return entries.map(e => {
     const name = e.name;
     const active = selected.includes(name);
-    const color = e.color ? `style="--tag-c:${safeTagColor(e.color, name)}"` : '';
-    return `<span class="tag-chip${active ? ' active' : ''}" data-toggle="${escapeHtml(name)}" data-kind="${kind}" ${color} title="${escapeHtml((e.libs || []).join('、'))}">${escapeHtml(name)}</span>`;
+    return `<span class="tag-chip${active ? ' active' : ''}" data-toggle="${escapeHtml(name)}" data-kind="${kind}" title="${escapeHtml((e.libs || []).join('、'))}">${escapeHtml(name)}</span>`;
   }).join('');
 }
 function renderAdvCondControls() {
@@ -904,11 +893,9 @@ function renderAdvCondControls() {
   const tBox = $('#cond-tag-box'), aBox = $('#cond-author-box');
   if (tBox) tBox.classList.toggle('hidden', !tagOn);
   if (aBox) aBox.classList.toggle('hidden', !authorOn);
-  const tagColorMap = {};
-  for (const t of state.advBankTags) if (t.color) tagColorMap[t.name] = t.color;
   const tSel = $('#cond-tag-selected');
   if (tSel && tagOn) {
-    tSel.innerHTML = chipSelectedHTML(state.advTags, 'tag', tagColorMap);
+    tSel.innerHTML = chipSelectedHTML(state.advTags, 'tag');
     tSel.querySelectorAll('[data-remove]').forEach(ch => ch.onclick = () => {
       state.advTags = state.advTags.filter(x => x !== ch.dataset.remove);
       renderAdvCondControls(); runAdvSearch();
@@ -916,7 +903,7 @@ function renderAdvCondControls() {
   }
   const aSel = $('#cond-author-selected');
   if (aSel && authorOn) {
-    aSel.innerHTML = chipSelectedHTML(state.advAuthors, 'author', null);
+    aSel.innerHTML = chipSelectedHTML(state.advAuthors, 'author');
     aSel.querySelectorAll('[data-remove]').forEach(ch => ch.onclick = () => {
       state.advAuthors = state.advAuthors.filter(x => x !== ch.dataset.remove);
       renderAdvCondControls(); runAdvSearch();
@@ -1174,9 +1161,8 @@ function buildTagWall(tags, kind) {
 }
 function tagWallChip(t) {
   const name = String(t.name || '');
-  const c = metaTagColor(name);
   const n = Number(t.groupCount) || 0;
-  return `<span class="tw-chip tw-clickable" data-tag="${escapeHtml(name)}" style="--tw-c:${c}" title="${escapeHtml(name)}：${n} 个组">${escapeHtml(name)}<i>${n}</i></span>`;
+  return `<span class="tw-chip tw-clickable" data-tag="${escapeHtml(name)}" title="${escapeHtml(name)}：${n} 个组">${escapeHtml(name)}<i>${n}</i></span>`;
 }
 // 爱心词云：参数方程画出爱心轮廓，条目名称放进轮廓内部（统一的 0~100 相对坐标系）。
 // 参数方程：x=16sin³t，y=13cos t−5cos2t−2cos3t−cos4t（数学坐标 y 向上），映射为容器百分比坐标。
@@ -1236,27 +1222,61 @@ function heartOutlinePath(scale = 1) {
   });
   return parts.join(' ') + ' Z';
 }
-// 渐变 + 柔光 + 两层同心波纹爱心；边框用极细的低透明度描边取代原来明显的粉红实线
-function heartSvg(uid, kind) {
-  const grad = `tw-g-${uid}`, hi = `tw-h-${uid}`;
-  const stops = kind === 'author'
-    ? '<stop offset="0%" stop-color="#a9c8ff"/><stop offset="42%" stop-color="#d8b8ff"/><stop offset="100%" stop-color="#ff9fd6"/>'
-    : '<stop offset="0%" stop-color="#8ed9ff"/><stop offset="40%" stop-color="#c0b4ff"/><stop offset="100%" stop-color="#ffa6d2"/>';
+// 爱弥斯胸口爱心：顶部白金光 → 中部淡青白 → 下部青蓝 → 尖端深蓝；
+// 青色发光描边、内部同心波纹、水波都由这一份 SVG 画出，文字层叠在其上。
+// 中轴星点：一条竖直细轴线 + 6 个白色四芒星，全部落在 x=50 的中轴线上，
+// 由中间最大向两端渐小（还原爱弥斯胸口爱心的星芒列），带白色/淡青发光以免被渐变淹没。
+const HEART_AXIS = [36, 84];
+const HEART_STARS = [[50, 42, .45], [50, 49, .8], [50, 57, 1.6], [50, 64, .9], [50, 70, .7], [50, 76, .5]];
+const HEART_SPARKS = [[39, 47, .28], [61, 45, .24], [35, 60, .3], [65, 59, .3], [40, 72, .24], [60, 71, .26], [45, 80, .2], [55, 82, .2]];
+function starBeamPath(r) {
+  const d = (r * 2.6).toFixed(2), w = (r * .13).toFixed(2);
+  return `M0 -${d} Q${w} -${w} ${d} 0 Q${w} ${w} 0 ${d} Q-${w} ${w} -${d} 0 Q-${w} -${w} 0 -${d} Z`;
+}
+function heartSvg(uid) {
+  const grad = `tw-g-${uid}`, hi = `tw-h-${uid}`, blur = `tw-b-${uid}`, tip = `tw-t-${uid}`, clip = `tw-c-${uid}`;
   const outer = heartOutlinePath(1);
+  const stars = HEART_STARS.map(([x, y, r]) =>
+    `<g class="tw-heart-star" transform="translate(${x} ${y})"><path class="tw-star-beam" d="${starBeamPath(r)}"/><circle class="tw-star-core" r="${(r * .2).toFixed(2)}"/></g>`).join('');
+  const sparks = HEART_SPARKS.map(([x, y, r]) => `<circle class="tw-heart-spark" cx="${x}" cy="${y}" r="${r}"/>`).join('');
   return `<svg class="tw-heart-outline" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
     <defs>
-      <linearGradient id="${grad}" x1="12%" y1="4%" x2="88%" y2="96%">${stops}</linearGradient>
-      <radialGradient id="${hi}" cx="46%" cy="34%" r="66%">
-        <stop offset="0%" stop-color="#ffffff" stop-opacity=".82"/>
-        <stop offset="55%" stop-color="#ffffff" stop-opacity=".16"/>
+      <linearGradient id="${grad}" x1="0%" y1="18%" x2="0%" y2="94%">
+        <stop offset="0%" stop-color="#fff3d2"/><stop offset="12%" stop-color="#ffe9c4"/>
+        <stop offset="25%" stop-color="#fff4e2"/><stop offset="38%" stop-color="#dff6f1"/>
+        <stop offset="50%" stop-color="#a9e6f2"/><stop offset="63%" stop-color="#6acdf2"/>
+        <stop offset="76%" stop-color="#3aa9ee"/><stop offset="89%" stop-color="#1a82dd"/>
+        <stop offset="100%" stop-color="#0c5fc8"/>
+      </linearGradient>
+      <radialGradient id="${hi}" cx="48%" cy="36%" r="48%">
+        <stop offset="0%" stop-color="#ffffff" stop-opacity=".62"/>
+        <stop offset="45%" stop-color="#fffaf0" stop-opacity=".20"/>
         <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
       </radialGradient>
+      <linearGradient id="${tip}" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#5ce6ff" stop-opacity=".95"/>
+        <stop offset="100%" stop-color="#8ceaff" stop-opacity="0"/>
+      </linearGradient>
+      <filter id="${blur}" x="-30%" y="-30%" width="160%" height="160%">
+        <feGaussianBlur stdDeviation="1.4"/>
+      </filter>
+      <clipPath id="${clip}"><path d="${outer}"/></clipPath>
     </defs>
-    <path d="${outer}" fill="url(#${grad})" fill-opacity=".60"/>
-    <path d="${outer}" fill="url(#${hi})"/>
-    <path class="tw-heart-ripple" d="${heartOutlinePath(0.78)}"/>
-    <path class="tw-heart-ripple tw-heart-ripple-2" d="${heartOutlinePath(0.52)}"/>
-    <path class="tw-heart-halo" d="${outer}"/>
+    <path class="tw-heart-halo" d="${outer}" filter="url(#${blur})"/>
+    <path d="${outer}" fill="url(#${grad})" fill-opacity=".94"/>
+    <g clip-path="url(#${clip})">
+      <path d="${outer}" fill="url(#${hi})"/>
+      <path class="tw-heart-ripple" d="${heartOutlinePath(0.78)}"/>
+      <path class="tw-heart-ripple tw-heart-ripple-2" d="${heartOutlinePath(0.56)}"/>
+      <path class="tw-heart-ripple tw-heart-ripple-3" d="${heartOutlinePath(0.34)}"/>
+      <path class="tw-heart-wave" d="M12 52 C32 45 68 61 88 50"/>
+      <path class="tw-heart-wave" d="M16 68 C34 60 66 76 84 66"/>
+      <path class="tw-heart-wave" d="M24 80 C38 74 62 86 76 78"/>
+      <path class="tw-heart-axis" d="M50 ${HEART_AXIS[0]} V${HEART_AXIS[1]}"/>
+      ${sparks}
+      ${stars}
+    </g>
+    <path class="tw-heart-tip" d="M49.7 89.5 Q49.9 95 50 99.2 Q50.1 95 50.3 89.5 Z" fill="url(#${tip})"/>
     <path class="tw-heart-edge" d="${outer}"/>
   </svg>`;
 }
@@ -1424,11 +1444,12 @@ function tagHeartCloud(tags, kind) {
   const { k, layout } = got;
   const W = Math.min(2200, Math.round(HEART_BASE_W / k));
   const words = items.map((it, i) => {
-    const p = layout.pos[i], c = metaTagColor(it.name);
-    return `<span class="tw-word tw-clickable" data-tag="${escapeHtml(it.name)}" style="left:${p.x.toFixed(2)}%;top:${p.y.toFixed(2)}%;font-size:${layout.fsList[i].toFixed(3)}cqw;color:${c}" title="${escapeHtml(it.name)}：${it.n} 个组">${escapeHtml(it.name)}</span>`;
+    const p = layout.pos[i];
+    // 字号仍由 groupCount 决定、位置仍用爱心布局；颜色不再按标签名分配，统一交给 --tag-wall-color
+    return `<span class="tw-word tw-clickable" data-tag="${escapeHtml(it.name)}" style="left:${p.x.toFixed(2)}%;top:${p.y.toFixed(2)}%;font-size:${layout.fsList[i].toFixed(3)}cqw" title="${escapeHtml(it.name)}：${it.n} 个组">${escapeHtml(it.name)}</span>`;
   }).join('');
   return `<div class="tw-cloud"><div class="tw-heart" style="width:${W}px">
-    ${heartSvg(++heartUid, kind)}
+    ${heartSvg(++heartUid)}
     ${words}
   </div></div>`;
 }
@@ -2816,7 +2837,7 @@ function renderTagChips() {
   if (!tags.size) { box.innerHTML = ''; return; }
   let html = `<span class="tag-chip${!state.libTagFilter ? ' active' : ''}" data-tag="">全部</span>`;
   for (const [name, color] of tags)
-    html += `<span class="tag-chip${state.libTagFilter === name ? ' active' : ''}" data-tag="${escapeHtml(name)}" style="--tag-c:${safeTagColor(color, name)}">${escapeHtml(name)}</span>`;
+    html += `<span class="tag-chip${state.libTagFilter === name ? ' active' : ''}" data-tag="${escapeHtml(name)}">${escapeHtml(name)}</span>`;
   box.innerHTML = html;
   box.querySelectorAll('.tag-chip').forEach(ch => ch.onclick = () => {
     state.libTagFilter = ch.dataset.tag || null;
@@ -2911,10 +2932,13 @@ function renderLibTree() {
       for (const g of visible) {
         const row = document.createElement('div');
         row.className = 'group-row' + (state.libSel?.type === 'group' && state.libSel.data.path === g.path ? ' selected' : '');
-        const dots = [...(g.tags || [])].sort((a, b) => tagCompare(a.name, b.name)).map(t => `<i class="tag-dot" style="background:${safeTagColor(t.color, t.name)}" title="${escapeHtml(t.name)}"></i>`).join('');
+        const tagNames = sortTagNames(g.tags || []);
+        // 与组卡片角标同款：白底胶囊 + 1 个暖粉圆点 + 数量，悬浮显示标签名
+        const badge = tagNames.length
+          ? `<span class="g-tagbadge" title="${escapeHtml(tagNames.join('、'))}"><i></i><b>${tagNames.length}</b></span>` : '';
         row.innerHTML = `<span class="g-seq">${g.seq != null ? String(g.seq).padStart(4, '0') : '—'}</span>
           <span class="g-name" title="${escapeHtml(g.path)}">${escapeHtml(g.displayName)}</span>
-          <span class="g-dotwrap">${dots}</span>
+          <span class="g-dotwrap">${badge}</span>
           <span class="g-meta">${g.fileCount} 文件 · ${fmtSize(g.totalSize)}</span>`;
         row.onclick = () => gotoGroup(g);
         wrap.appendChild(row);
@@ -2953,7 +2977,7 @@ function showCategoryView(cat) {
     <div class="tile g-tile${selClass(g.path)}" data-i="${i}"${cardDataAttr('group', g.path, g.displayName)}>
       <div class="t-slot">
         ${g.cover ? `<img src="${escapeHtml(fileUrl(g.cover))}" alt="">` : '<span class="cover-fallback">📚</span>'}
-        ${(g.tags && g.tags.length) ? `<div class="t-tags">${[...g.tags].sort((a, b) => tagCompare(a.name, b.name)).map(t => `<i style="background:${safeTagColor(t.color, t.name)}" title="${escapeHtml(t.name)}"></i>`).join('')}</div>` : ''}
+        ${(g.tags && g.tags.length) ? `<div class="t-tags" title="${escapeHtml(sortTagNames(g.tags.map(t => t.name)).join('、'))}"><i></i><b>${g.tags.length}</b></div>` : ''}
       </div>
       <div class="t-foot">
         <div class="t-name" title="${escapeHtml(g.displayName)}">${escapeHtml(g.displayName)}</div>
@@ -3231,24 +3255,34 @@ $('#btn-lib-new').onclick = () => openLibCreateModal();
 
 function openLibMigrateModal(prev = {}) {
   const libName = baseName(state.libRoot);
+  const curSplit = Number(prev.split || 0);
+  const splitHTML = [0, 1, 2, 4, 10, 20, 50].map(gb =>
+    `<option value="${gb}"${gb === curSplit ? ' selected' : ''}>${gb === 0 ? '不分卷（单个 .zip）' : gb + ' GB / 卷'}</option>`).join('');
   showModal('迁移文库', `
     <div class="hint">默认把文库「<b>${escapeHtml(libName)}</b>」整体移动到新位置：所有文件与账本（含标签/预览图）一起移动，迁移后原位置不再保留。</div>
     <label class="field-label">目标位置</label>
     <div class="search-row"><input id="m-lib-path" placeholder="点击右侧「选择…」指定目标位置" readonly value="${escapeHtml(prev.path || '')}"><button id="m-lib-pick" type="button">选择…</button></div>
     <label class="chk-row"><input type="checkbox" id="m-lib-zip"${prev.zip ? ' checked' : ''}><span>创建压缩包副本</span></label>
-    <div class="hint">勾选后<b>不移动原文库</b>，而是在目标位置生成「<b>${escapeHtml(libName)}.zip</b>」文库副本（含文件、账本、标签与预览图），可交给其他用户用「转入」还原成新文库；未勾选则仍为整体迁移。</div>`,
+    <div class="hint">勾选后<b>不移动原文库</b>，而是在目标位置生成「<b>${escapeHtml(libName)}.zip</b>」文库副本（含文件、账本、标签与预览图）；选择分卷大小后，大文库会切成 <b>${escapeHtml(libName)}.part001.zip …</b> 多个独立可读的 .zip 与一份 <b>.parts.json</b> 清单，交给其他用户用「转入」还原；未勾选则仍为整体迁移。</div>
+    <div id="m-lib-split-box"${prev.zip ? '' : ' class="hidden"'}>
+      <label class="field-label">分卷大小（超过 50GB 的文库建议 4~10GB / 卷）</label>
+      <select id="m-lib-split">${splitHTML}</select>
+    </div>`,
     async () => {
       const newParent = $('#m-lib-path').value.trim();
       const asZip = !!($('#m-lib-zip') && $('#m-lib-zip').checked);
+      const splitGB = asZip && $('#m-lib-split') ? Number($('#m-lib-split').value) : 0;
+      const splitSize = splitGB * 1024 * 1024 * 1024;
       if (!newParent) { toast('请先选择目标位置', true); return true; }
       const okBtn = $('#modal-ok');
       okBtn.disabled = true;
       try {
-        if (asZip) toast('正在生成文库副本压缩包，请稍候…');
-        const r = await window.api.libMigrate(state.libRoot, newParent, asZip);
+        if (asZip) toast(splitSize ? '正在分卷生成文库副本压缩包，请稍候…' : '正在生成文库副本压缩包，请稍候…');
+        const r = await window.api.libMigrate(state.libRoot, newParent, asZip, splitSize);
         if (r.error) { toast(r.error, true); return true; }
         if (r.zip) {
-          toast(`文库副本已生成：${r.path}（${r.entries} 项，${fmtSize(r.size)}）`);
+          if (r.split) toast(`文库副本已分为 ${r.parts} 卷：${r.path}（${r.entries} 项，${fmtSize(r.size)}）`);
+          else toast(`文库副本已生成：${r.path}（${r.entries} 项，${fmtSize(r.size)}）`);
           return;   // 原文库未移动，不切换当前文库
         }
         state.libRoot = r.path;
@@ -3263,10 +3297,13 @@ function openLibMigrateModal(prev = {}) {
         renderBreadcrumb();
       } finally { okBtn.disabled = false; }
     }, '开始迁移');
+  const zipBox = $('#m-lib-zip'), splitBox = $('#m-lib-split-box');
+  if (zipBox && splitBox) zipBox.onchange = () => splitBox.classList.toggle('hidden', !zipBox.checked);
   $('#m-lib-pick').onclick = async () => {
     const curZip = $('#m-lib-zip') ? $('#m-lib-zip').checked : (prev.zip || false);
+    const keepSplit = $('#m-lib-split') ? Number($('#m-lib-split').value) : curSplit;
     const p = await pickFolderSafe();
-    if (p) openLibMigrateModal({ path: p, zip: curZip });
+    if (p) openLibMigrateModal({ path: p, zip: curZip, split: keepSplit });
   };
 }
 $('#btn-lib-migrate').onclick = () => {
@@ -3277,12 +3314,12 @@ $('#btn-lib-migrate').onclick = () => {
 // ---------- 转入文库（与「创建压缩包副本」配对，实现文库分享） ----------
 function openLibImportModal(prev = {}) {
   showModal('转入文库', `
-    <div class="hint">把「迁移 → 创建压缩包副本」生成的 .zip 还原成一个新文库：解压后自动登记并重新扫描账本，已有文库不受影响。</div>
+    <div class="hint">把「迁移 → 创建压缩包副本」生成的 .zip 还原成一个新文库：单卷直接选 .zip；分卷副本可任选一卷 .zip 或选 .parts.json 清单，程序会自动找齐全套并按顺序合并。解压后自动登记并重新扫描账本，已有文库不受影响。</div>
     <label class="field-label">文库副本压缩包</label>
     <div class="search-row"><input id="m-imp-zip" placeholder="点击右侧「选择…」指定 .zip 文件" readonly value="${escapeHtml(prev.zip || '')}"><button id="m-imp-zip-pick" type="button">选择…</button></div>
     <label class="field-label">转入位置（新文库建在此目录下）</label>
     <div class="search-row"><input id="m-imp-path" placeholder="点击右侧「选择…」指定位置" readonly value="${escapeHtml(prev.path || '')}"><button id="m-imp-path-pick" type="button">选择…</button></div>
-    <div class="hint">新文库名称取自压缩包文件名（不含 .zip）；若该位置已有同名文件夹会直接提示失败，不会覆盖。压缩包来自他人，导入时会校验路径穿越与体积上限。</div>`,
+    <div class="hint">新文库名称取自压缩包文件名（不含 .zip），分卷副本则取自清单中的库名；若该位置已有同名文件夹会直接提示失败，不会覆盖。压缩包来自他人，导入时会校验路径穿越、分卷完整性与体积上限。</div>`,
     async () => {
       const zipPath = $('#m-imp-zip').value.trim();
       const parentPath = $('#m-imp-path').value.trim();
@@ -3306,7 +3343,9 @@ function openLibImportModal(prev = {}) {
         state.view = 'lib';
         await loadLibrary();
         renderBreadcrumb();
-        toast(`已转入文库「${r.name}」：${r.path}（${r.files} 个文件）`);
+        toast(r.parts
+          ? `已转入文库「${r.name}」：${r.path}（${r.parts} 卷，${r.files} 个文件）`
+          : `已转入文库「${r.name}」：${r.path}（${r.files} 个文件）`);
       } finally { okBtn.disabled = false; }
     }, '开始转入');
   $('#m-imp-zip-pick').onclick = async () => {
@@ -3381,10 +3420,8 @@ $('#btn-add-to-group').onclick = async () => {
 // ---------- 批量添加：单页表单（5 项依次排列） ----------
 // 表单状态独立于 DOM：系统对话框不可用时内置选择器会临时占用通用弹窗，
 // 关闭后重新渲染即可恢复，已填内容不会丢失。
-const BA_TAG_COLORS = META_TAG_COLORS;
-function batchTagColor(name) { return metaTagColor(name); }
 function batchTagChipsHtml(tags) {
-  return sortTagNames(tags).map(t => `<span class="tag-chip mini" style="--tag-c:${batchTagColor(t)}">${escapeHtml(t)}<i class="tag-x" data-ba-x="${escapeHtml(t)}" title="移除">✕</i></span>`).join('');
+  return sortTagNames(tags).map(t => `<span class="tag-chip mini">${escapeHtml(t)}<i class="tag-x" data-ba-x="${escapeHtml(t)}" title="移除">✕</i></span>`).join('');
 }
 
 function batchLocRow(b, loc, text, kindText, cls) {

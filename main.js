@@ -836,13 +836,13 @@ ipcMain.handle('dialog:pickFiles', async (e) => {
   } catch { return []; }
 });
 
-// 单文件选择器：只列 .zip，供「转入」挑选文库副本压缩包
+// 单文件选择器：列 .zip 与 .parts.json，供「转入」挑选单卷 / 任一分卷 / 分卷清单
 ipcMain.handle('dialog:pickArchive', async (e) => {
   try {
     const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(e.sender), {
-      title: '选择文库副本压缩包（.zip）',
+      title: '选择文库副本（.zip 单卷 / 任一分卷 / .parts.json 清单）',
       properties: ['openFile'],
-      filters: [{ name: 'ZIP 文库副本', extensions: ['zip'] }]
+      filters: [{ name: 'ZIP 文库副本', extensions: ['zip', 'json'] }]
     });
     return r.canceled ? null : r.filePaths[0];
   } catch { return null; }
@@ -951,13 +951,9 @@ ipcMain.handle('fs:detail', async (e, p) => {
 const DEFAULT_CATS = ['大类1', '大类2'];
 // 文库注册表：记录所有文库的位置（文库本体在用户指定路径，注册表在应用数据目录）
 const REGISTRY_FILE = path.join(app.getPath('userData'), 'libraries.json');
-const TAG_COLORS = ['#e74c3c', '#e67e22', '#d4a017', '#2ecc71', '#1abc9c', '#3498db', '#9b59b6', '#e91e63'];
-
-function tagColor(name) {
-  let h = 0;
-  for (const c of String(name)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return TAG_COLORS[h % TAG_COLORS.length];
-}
+// v0.4.11 起所有标签统一为暖粉色（与界面 --tag-wall-color 一致），新标签与旧账本都归一到这一色。
+const TAG_COLOR = '#ff9fd6';
+function tagColor(name) { return TAG_COLOR; }
 
 // 标签统一按名称排序（中文拼音 + 数字按数值），与添加标签的先后顺序无关。
 // 末尾用码点比较兜底，保证只差大小写 / 全半角的标签也有确定的顺序。
@@ -990,14 +986,9 @@ function mergeTags(a, b) {
   }
   return out.sort((a, b) => tagCompare(a.name, b.name));
 }
-// 颜色会被渲染层插进 HTML 的 style 属性，而账本可能来自「别人给你的文库文件夹」。
-// 只接受合法的 #RGB / #RGBA / #RRGGBB / #RRGGBBAA，其它一律按标签名重新分配，
-// 避免账本里埋 `red" onmouseover=...` 之类的注入载荷。
-function safeTagColor(c, name) {
-  const s = String(c == null ? '' : c).trim();
-  const hex = s.startsWith('#') ? s.slice(1) : '';
-  return /^[0-9a-fA-F]+$/.test(hex) && [3, 4, 6, 8].includes(hex.length) ? s : tagColor(name);
-}
+// 旧账本里存过按名称分配的 8 色，v0.4.11 起一律归一为统一暖粉；
+// 不再把账本字符串写进渲染层 style 属性（顺带彻底消除颜色字段的注入面）。
+function safeTagColor(c, name) { return TAG_COLOR; }
 function normMeta(raw) {
   const m = emptyMeta();
   if (!raw || typeof raw !== 'object') return m;
@@ -1736,8 +1727,9 @@ ipcMain.handle('lib:create', async (e, { parentPath, name }) => {
 
 // 迁移文库 / 创建压缩包副本：
 // asZip=false（默认）保持原行为 —— 整个文库（文件+账本）搬到新路径并更新注册表；
-// asZip=true 时原文库原地不动，只在目标位置生成「<库名>.zip」副本，供「转入」还原。
-ipcMain.handle('lib:migrate', async (e, { oldPath, newParent, asZip }) => {
+// asZip=true 时原文库原地不动，只在目标位置生成「<库名>.zip」副本，供「转入」还原；
+// 传入 splitSize（字节）时启用分卷，按每卷目标大小切成多个独立可读的 .zip + 一份 .parts.json 清单。
+ipcMain.handle('lib:migrate', async (e, { oldPath, newParent, asZip, splitSize }) => {
   if (!isAllowed(oldPath) || !isAllowed(newParent)) return { error: '无权访问该目录' };
   try {
     const libName = path.basename(oldPath);
@@ -1750,10 +1742,17 @@ ipcMain.handle('lib:migrate', async (e, { oldPath, newParent, asZip }) => {
         return { error: '压缩包不能存放在文库内部，请选择文库之外的位置' };
       if (!isAllowed(zipPath)) return { error: '无权在该位置创建压缩包' };
       if (fss.existsSync(zipPath)) return { error: '目标位置已存在同名压缩包：' + zipPath };
+      const split = Math.max(0, Number(splitSize) || 0);
+      if (split && (split < 64 * 1024 * 1024 || split > 1024 * 1024 * 1024 * 1024))
+        return { error: '分卷大小需在 64MB ~ 1TB 之间' };
       const st = await fs.stat(oldPath);
       if (!st.isDirectory()) return { error: '文库路径不是文件夹' };
       await fs.mkdir(newParent, { recursive: true });
-      const r = await zipTool.createZip(oldPath, zipPath);
+      const r = split
+        ? await zipTool.createSplitZip(oldPath, zipPath, split)
+        : await zipTool.createZip(oldPath, zipPath);
+      if (r.split)
+        return { ok: true, zip: true, split: true, path: r.path, parts: r.parts, entries: r.entries, size: r.size };
       return { ok: true, zip: true, path: zipPath, entries: r.entries, size: r.size };
     }
     const target = path.join(newParent, libName);
@@ -1781,15 +1780,20 @@ ipcMain.handle('lib:migrate', async (e, { oldPath, newParent, asZip }) => {
 });
 
 // 转入文库：把「迁移 → 创建压缩包副本」生成的 .zip 解压成新文库。
-// 新文库名 = 压缩包文件名去掉扩展名；解压到临时目录再就位，失败不会留下半份文库。
+// 分卷副本可传 .parts.json 清单或任意一卷 .zip，自动找齐全套后依次解压到同一临时目录。
+// 新文库名 = 压缩包文件名去掉扩展名（分卷则取清单里的库名 / 卷名前缀）；失败不会留下半份文库。
 ipcMain.handle('lib:importArchive', async (e, { zipPath, parentPath }) => {
   if (!isAllowed(zipPath) || !isAllowed(parentPath)) return { error: '无权访问该路径' };
   try {
-    if (!/\.zip$/i.test(zipPath)) return { error: '请选择 .zip 格式的文库副本压缩包' };
+    if (!/\.zip$/i.test(zipPath) && !/\.parts\.json$/i.test(zipPath))
+      return { error: '请选择 .zip 分卷或 .parts.json 分卷清单' };
     let st;
     try { st = await fs.stat(zipPath); } catch { return { error: '压缩包不存在：' + zipPath }; }
     if (!st.isFile()) return { error: '请选择压缩包文件，不是文件夹' };
-    const name = path.basename(zipPath, path.extname(zipPath)).trim();
+    let splitInfo = null;
+    try { splitInfo = await zipTool.resolveSplitParts(zipPath); }
+    catch (err) { return { error: err.message }; }
+    const name = splitInfo ? splitInfo.name : path.basename(zipPath, path.extname(zipPath)).trim();
     const bad = nameError(name);
     if (bad) return { error: '压缩包文件名不能用作文库名：' + bad };
     const target = path.join(parentPath, name);
@@ -1799,7 +1803,19 @@ ipcMain.handle('lib:importArchive', async (e, { zipPath, parentPath }) => {
       return { error: '该位置已登记为文库：' + target };
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'fm-lib-import-'));
     try {
-      const r = await zipTool.extractZip(zipPath, tmp);
+      let r;
+      if (splitInfo) {
+        // 每卷都是「文库根下的相对路径」，禁用顶层目录剥离，否则只含同一大类的卷会被剥错一层。
+        let files = 0, bytes = 0;
+        for (const p of splitInfo.parts) {
+          const one = await zipTool.extractZip(p, tmp, { stripRoot: false });
+          files += one.files;
+          bytes += one.bytes;
+        }
+        r = { files, bytes };
+      } else {
+        r = await zipTool.extractZip(zipPath, tmp);
+      }
       await fs.mkdir(parentPath, { recursive: true });
       await moveInto(tmp, target);       // 同盘 rename，跨盘复制+校验后删临时目录
       const scanned = await scanLibrary(target);   // 以新位置重建账本（相对路径自动还原）
@@ -1808,7 +1824,7 @@ ipcMain.handle('lib:importArchive', async (e, { zipPath, parentPath }) => {
       if (!reg.libraries.some(l => l.path === target))
         reg.libraries.push({ name, path: target, createdAt: Date.now() });
       writeRegistry(reg);
-      return { ok: true, name, path: target, files: r.files, bytes: r.bytes };
+      return { ok: true, name, path: target, files: r.files, bytes: r.bytes, parts: splitInfo ? splitInfo.parts.length : 0 };
     } catch (err) {
       await fs.rm(target, { recursive: true, force: true }).catch(() => {});
       return { error: err.message };

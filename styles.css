@@ -11,6 +11,7 @@
   --hover: #f0f3f8;
   --selected: #dbe7fd;
   --danger: #d93025;
+  --tag-wall-color: #ff9fd6;  /* 爱心墙文字 / 组卡片标签角标共用：满回路暖粉 */
   --left-w: 300px;
   --right-w: 300px;
 
@@ -839,23 +840,36 @@ button { font-family: inherit; }
   display: inline-flex; align-items: center; gap: 3px;
   padding: 2px 8px; border-radius: 10px;
   font-size: var(--fs-xs); cursor: pointer; user-select: none;
-  background: var(--panel-2); border: 1px solid var(--border);
-  color: var(--text);
+  background: var(--panel-2); border: 1px solid var(--tag-wall-color);
+  color: var(--tag-wall-color);
 }
-.tag-chip[style] { border-color: var(--tag-c); color: var(--tag-c); }
+.tag-chip[style] { border-color: var(--tag-wall-color); color: var(--tag-wall-color); }
 .tag-chip:hover { filter: brightness(1.08); }
-.tag-chip.active { background: var(--tag-c, var(--accent)); color: #fff; border-color: transparent; }
+.tag-chip.active { background: var(--tag-wall-color); color: #fff; border-color: transparent; }
 .tag-chip.mini { padding: 1px 6px; font-size: var(--fs-xs); cursor: default; }
 .tag-x {
   font-style: normal; margin-left: 3px; opacity: .7;
   cursor: pointer; font-size: var(--fs-xs);
 }
 .tag-x:hover { opacity: 1; color: var(--danger); }
-.tag-dot {
-  display: inline-block; width: 7px; height: 7px;
-  border-radius: 50%; margin-right: 2px;
+/* 左侧目录树的组标签角标：与组卡片右上角同款「白底胶囊 + 暖粉圆点 + 数量 + 悬浮显示」 */
+.g-dotwrap { display: inline-flex; margin-left: 4px; flex: 0 0 auto; }
+.g-tagbadge {
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 1px 5px; border-radius: 9px;
+  background: rgba(255, 255, 255, .92);
+  box-shadow: 0 1px 2px rgba(30, 60, 110, .1);
+  cursor: default;
 }
-.g-dotwrap { display: inline-flex; margin-left: 4px; }
+.g-tagbadge i {
+  width: 6px; height: 6px; border-radius: 50%; flex: 0 0 auto;
+  background: var(--tag-wall-color);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .85);
+}
+.g-tagbadge b {
+  font-size: var(--fs-xs); line-height: 1;
+  font-weight: var(--fw-strong); color: var(--text-sub);
+}
 .detail-tags { display: flex; flex-wrap: wrap; gap: 4px; padding: 2px 0 6px; }
 .tag-add-row { display: flex; gap: 4px; margin-top: 4px; }
 .tag-add-row input {
@@ -876,19 +890,28 @@ button { font-family: inherit; }
 }
 .ghost-btn:hover { background: var(--hover); }
 
-/* 组卡片（含预览图）—— 尺寸与其它层级一致，只多了一层标签点 */
+/* 组卡片（含预览图）—— 尺寸与其它层级一致，只多了一层标签角标 */
 .cover-fallback { font-size: 34px; opacity: .55; }
-/* 标签点浮在封面右上角，不占高度，保证卡片高度与别层一致 */
+/* 右上角：1 个暖粉圆点（与标签墙文字同色）+ 本组标签数，标签多时也不会一排显示不全；
+   具体标签名放进 title，鼠标悬浮仍可查看 */
 .t-tags {
   position: absolute;
   top: 6px; right: 6px;
-  display: flex; gap: 3px;
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 6px 2px 5px; border-radius: 10px;
+  background: rgba(255, 255, 255, .9);
+  box-shadow: 0 1px 3px rgba(30, 60, 110, .12);
   z-index: 2;
 }
 .t-tags i {
   width: 8px; height: 8px; border-radius: 50%;
-  display: inline-block;
+  display: inline-block; flex: 0 0 auto;
+  background: var(--tag-wall-color);
   box-shadow: 0 0 0 1.5px rgba(255,255,255,.85);
+}
+.t-tags b {
+  font-size: var(--fs-xs); line-height: 1;
+  font-weight: var(--fw-strong); color: var(--text-sub);
 }
 
 /* 分页 */
@@ -1364,8 +1387,8 @@ body[data-section="records"] #history-box { flex: 1 1 auto; max-height: none; }
 .tw-chip {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 6px 12px; border-radius: 18px;
-  border: 1px solid var(--tw-c, var(--border));
-  color: var(--tw-c, var(--text)); background: var(--panel-2);
+  border: 1px solid var(--tag-wall-color);
+  color: var(--tag-wall-color); background: var(--panel-2);
   font-size: var(--fs-base);
 }
 .tw-chip i { font-style: normal; font-size: var(--fs-xs); color: var(--text-weak); }
@@ -1379,18 +1402,34 @@ body[data-section="records"] #history-box { flex: 1 1 auto; max-height: none; }
 .tw-heart-outline {
   position: absolute; inset: 0; width: 100%; height: 100%;
   pointer-events: none; overflow: visible;
-  filter: drop-shadow(0 0 16px rgba(158, 164, 255, .28));
+  filter: drop-shadow(0 0 16px rgba(90, 220, 255, .48));
 }
 /* vector-effect 让描边宽度不随 viewBox 放大：爱心变大时边框依旧是细细的一圈 */
 .tw-heart-outline path { vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke: none; }
-.tw-heart-outline .tw-heart-halo { fill: none; stroke: rgba(255, 150, 205, .16); stroke-width: 5px; }
-.tw-heart-outline .tw-heart-edge { fill: none; stroke: rgba(255, 255, 255, .72); stroke-width: 1px; }
-.tw-heart-outline .tw-heart-ripple { fill: none; stroke: rgba(255, 255, 255, .40); stroke-width: .9px; }
-.tw-heart-outline .tw-heart-ripple-2 { stroke: rgba(255, 255, 255, .26); stroke-width: .8px; }
+/* 青色发光描边：粗青光晕（SVG 高斯模糊）+ 细亮边 */
+.tw-heart-outline .tw-heart-halo { fill: none; stroke: rgba(90, 230, 255, .85); stroke-width: 4px; }
+.tw-heart-outline .tw-heart-edge { fill: none; stroke: rgba(205, 250, 255, .9); stroke-width: 1px; }
+.tw-heart-outline .tw-heart-ripple { fill: none; stroke: rgba(255, 255, 255, .42); stroke-width: .9px; }
+.tw-heart-outline .tw-heart-ripple-2 { stroke: rgba(255, 255, 255, .30); stroke-width: .8px; }
+.tw-heart-outline .tw-heart-ripple-3 { stroke: rgba(255, 255, 255, .22); stroke-width: .8px; }
+.tw-heart-outline .tw-heart-wave { fill: none; stroke: rgba(255, 255, 255, .28); stroke-width: .8px; }
+.tw-heart-outline .tw-heart-tip { stroke: none; opacity: .8; }
+/* 中轴：一条细亮线，上面串 6 个白色四芒星（中间最大、两端渐小） */
+.tw-heart-outline .tw-heart-axis {
+  fill: none; stroke: rgba(255, 255, 255, .62); stroke-width: 1px;
+  vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 0 2px #cff6ff);
+}
+.tw-heart-outline .tw-heart-spark { fill: rgba(255, 255, 255, .6); }
+.tw-heart-outline .tw-heart-star .tw-star-beam {
+  fill: #fff; stroke: #fff; stroke-width: .1; vector-effect: none;
+  filter: drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 3px #8fe8ff);
+}
+.tw-heart-outline .tw-heart-star .tw-star-core { fill: #fff; stroke: none; }
 .tw-word {
   position: absolute; transform: translate(-50%, -50%);
   white-space: nowrap; line-height: 1; font-weight: var(--fw-strong);
-  text-shadow: 0 0 3px rgba(255,255,255,.95), 0 1px 2px rgba(255,255,255,.75);
+  color: var(--tag-wall-color);
   cursor: default;
 }
 .tw-word:hover { filter: brightness(1.15); z-index: 2; }
