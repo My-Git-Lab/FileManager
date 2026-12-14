@@ -228,6 +228,50 @@ async function statEntry(fullPath, name) {
   }
 }
 
+// ---------- 长任务：进度上报与取消 ----------
+// 渲染层发起 invoke 时带上 taskId；主进程在关键循环里 report() 上报进度、check() 检查取消。
+// 取消只置标志，真正的中断发生在最近的检查点；检查点抛出的错误由各 handler 转成 { cancelled: true }。
+// 进度用固定通道 task:progress 单向推给发起者，不额外暴露 ipcRenderer 通用监听能力。
+const activeTasks = new Map();
+class TaskCancelled extends Error {
+  constructor() { super('任务已取消'); this.cancelled = true; }
+}
+function isTaskCancel(err) { return !!(err && err.cancelled); }
+function beginTask(e, taskId, label) {
+  const id = String(taskId || '').slice(0, 64);
+  // 没带 taskId 的旧调用：不上报、不可取消，行为与之前完全一致
+  if (!id) return { id: '', report: () => {}, check: () => {} };
+  const t = { cancelled: false, sender: e.sender, label, last: 0 };
+  activeTasks.set(id, t);
+  const report = (done, total, text) => {
+    if (t.cancelled) throw new TaskCancelled();
+    const now = Date.now();
+    if (now - t.last < 60 && done < total) return;   // 节流，避免大批量时刷爆 IPC
+    t.last = now;
+    const d = Math.max(0, Number(done) || 0), tt = Math.max(0, Number(total) || 0);
+    if (!t.sender.isDestroyed()) t.sender.send('task:progress', {
+      id, label: String(label || ''), done: d, total: tt,
+      percent: tt ? Math.min(100, Math.round(d / tt * 100)) : 0,
+      text: String(text || '')
+    });
+  };
+  const check = () => { if (t.cancelled) throw new TaskCancelled(); };
+  return { id, report, check };
+}
+async function runTask(e, taskId, label, fn) {
+  const { id, report, check } = beginTask(e, taskId, label);
+  try { return await fn({ report, check }); }
+  catch (err) { if (isTaskCancel(err)) return { cancelled: true }; throw err; }
+  finally { if (id) activeTasks.delete(id); }
+}
+// 只允许取消「本窗口自己发起、且仍在进行中」的任务
+ipcMain.handle('task:cancel', (e, { id }) => {
+  const t = activeTasks.get(String(id || ''));
+  if (!t || t.sender !== e.sender) return false;
+  t.cancelled = true;
+  return true;
+});
+
 // ---------- IPC: 浏览目录 ----------
 ipcMain.handle('fs:list', async (e, dirPath) => {
   if (!isAllowed(dirPath)) return { error: '无权访问该目录' };
@@ -1025,30 +1069,51 @@ function normMetaMap(raw, groupRels) {
   }
   return out;
 }
+// 只保留仍对应「真实存在的组」的维护信息，顺带清掉孤立维护信息：
+//  - liveGroups（本次扫描得到的磁盘组集合，或账本 categories 的组集合）里的键一律保留；
+//  - 不在集合里、但目录仍在磁盘上的键先保留，避免目录临时不可读时误删作者 / 标签；
+//  - 组目录已不存在的键就是孤立维护信息，读到这里即丢弃；scanLibrary 随后写回账本，
+//    所以每次打开 / 刷新文库都会自动完成清理，不需要专门的清理按钮。
+// 这属于数据自愈，不是删组时的强一致同步：删组后到下次扫描前，账本里可能短暂残留。
+function pruneMetaMap(mm, root, liveGroups) {
+  if (!liveGroups || !liveGroups.size) return mm;
+  const out = {};
+  for (const [k, v] of Object.entries(mm)) {
+    if (liveGroups.has(k)) { out[k] = v; continue; }
+    const parts = String(k).split('/').filter(Boolean);
+    if (levelOfRel(k) !== 'group' || parts.includes('.') || parts.includes('..')) continue;
+    try { if (fss.existsSync(path.join(root, k))) out[k] = v; } catch {}
+  }
+  return out;
+}
 // 从账本读取 meta，结果只含组级键。新版读 meta；旧版（组标签 + fileMeta）一并归并到组。
-function metaFromLedger(led, root) {
+function metaFromLedger(led, root, liveGroups) {
   const cats = (led && led.categories) || [];
   const base = led && led.root ? led.root : root;
   const groupRels = new Set();
   for (const c of cats)
     for (const g of (c.groups || []))
       if (g.path) groupRels.add(relKey(base, g.path));
-  if (led && led.meta && typeof led.meta === 'object' && !Array.isArray(led.meta))
-    return normMetaMap(led.meta, groupRels);
-  const raw = {};
-  for (const c of cats) {
-    for (const g of (c.groups || [])) {
-      if (!(g.tags || []).length) continue;
-      const rel = relKey(base, g.path);
-      const cur = raw[rel] || emptyMeta();
-      cur.tags = mergeTags(cur.tags, g.tags);
-      raw[rel] = cur;
+  let mm;
+  if (led && led.meta && typeof led.meta === 'object' && !Array.isArray(led.meta)) {
+    mm = normMetaMap(led.meta, groupRels);
+  } else {
+    const raw = {};
+    for (const c of cats) {
+      for (const g of (c.groups || [])) {
+        if (!(g.tags || []).length) continue;
+        const rel = relKey(base, g.path);
+        const cur = raw[rel] || emptyMeta();
+        cur.tags = mergeTags(cur.tags, g.tags);
+        raw[rel] = cur;
+      }
     }
+    const fm = (led && led.fileMeta && typeof led.fileMeta === 'object' && !Array.isArray(led.fileMeta))
+      ? led.fileMeta : {};
+    for (const [rel, v] of Object.entries(fm)) raw[rel] = v;
+    mm = normMetaMap(raw, groupRels);
   }
-  const fm = (led && led.fileMeta && typeof led.fileMeta === 'object' && !Array.isArray(led.fileMeta))
-    ? led.fileMeta : {};
-  for (const [rel, v] of Object.entries(fm)) raw[rel] = v;
-  return normMetaMap(raw, groupRels);
+  return pruneMetaMap(mm, root, liveGroups || groupRels);
 }
 function persistMeta(led, mm) {
   led.meta = mm;                                  // 只含组级键，无来源字段
@@ -1057,12 +1122,60 @@ function persistMeta(led, mm) {
   return led;
 }
 
+// ---------- 原子写：所有落盘 JSON 统一走这里 ----------
+// 先写同目录 .tmp → 把上一份完整版本留作 .bak → 一次性改名替换。
+// 中途断电 / 被强关最多损失本次写入，旧的完整版本仍在 .bak，readXxx 会自动回退到它。
+// 与 zipTool「先写临时再就位」是同一套做法，个别不允许覆盖的环境才退回直接写。
+function atomicWriteSync(dest, payload) {
+  fss.mkdirSync(path.dirname(dest), { recursive: true });
+  const tmp = dest + '.tmp';
+  fss.writeFileSync(tmp, payload);
+  try {
+    try { fss.copyFileSync(dest, dest + '.bak'); } catch {}
+    try { fss.renameSync(tmp, dest); }
+    catch (err) {
+      if (!['EPERM', 'EACCES', 'EEXIST'].includes(err.code)) throw err;
+      fss.writeFileSync(dest, payload);
+    }
+  } finally {
+    try { fss.unlinkSync(tmp); } catch {}
+  }
+}
+async function atomicWrite(dest, payload) {
+  await fs.mkdir(path.dirname(dest), { recursive: true });
+  const tmp = dest + '.tmp';
+  await fs.writeFile(tmp, payload);
+  try {
+    try { await fs.copyFile(dest, dest + '.bak'); } catch {}
+    try { await fs.rename(tmp, dest); }
+    catch (err) {
+      if (!['EPERM', 'EACCES', 'EEXIST'].includes(err.code)) throw err;
+      await fs.writeFile(dest, payload);
+    }
+  } finally {
+    await fs.unlink(tmp).catch(() => {});
+  }
+}
+// 主文件损坏时依次尝试主文件与 .bak；都读不出来才返回 null，由调用方决定降级方式
+function readJsonWithBackup(file) {
+  for (const f of [file, file + '.bak']) {
+    try { return JSON.parse(fss.readFileSync(f, 'utf8')); } catch {}
+  }
+  return null;
+}
+async function readJsonAsyncWithBackup(file) {
+  for (const f of [file, file + '.bak']) {
+    try { return JSON.parse(await fs.readFile(f, 'utf8')); } catch {}
+  }
+  return null;
+}
+
 function readRegistry() {
-  try { return JSON.parse(fss.readFileSync(REGISTRY_FILE, 'utf8')); } catch { return { libraries: [] }; }
+  const raw = readJsonWithBackup(REGISTRY_FILE);
+  return raw && Array.isArray(raw.libraries) ? raw : { libraries: [] };
 }
 function writeRegistry(reg) {
-  fss.mkdirSync(path.dirname(REGISTRY_FILE), { recursive: true });
-  fss.writeFileSync(REGISTRY_FILE, JSON.stringify(reg, null, 2));
+  atomicWriteSync(REGISTRY_FILE, JSON.stringify(reg, null, 2));
 }
 
 // ---------- 账本路径脱敏：磁盘只存相对路径 ----------
@@ -1123,10 +1236,12 @@ function hydrateLedger(led, root) {
   return out;
 }
 async function readLedger(lp, root) {
-  return hydrateLedger(JSON.parse(await fs.readFile(lp, 'utf8')), root);
+  const raw = await readJsonAsyncWithBackup(lp);
+  if (!raw || typeof raw !== 'object') throw new Error('账本不可读：' + lp);
+  return hydrateLedger(raw, root);
 }
 async function writeLedger(lp, led, root) {
-  await fs.writeFile(lp, JSON.stringify(dehydrateLedger(led, root), null, 2));
+  await atomicWrite(lp, JSON.stringify(dehydrateLedger(led, root), null, 2));
 }
 
 // ---------- 文库标签库：每个文库一份，随文库文件夹一起存放 ----------
@@ -1150,7 +1265,7 @@ function cleanTagNames(list) {
 // counts[标签名] = 该文库里「拥有」此标签的文件组数（随文库一起记录）。
 function readTagBankFull(root) {
   try {
-    const raw = JSON.parse(fss.readFileSync(tagBankPath(root), 'utf8'));
+    const raw = readJsonWithBackup(tagBankPath(root));
     const arr = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.tags) ? raw.tags : []);
     const names = cleanTagNames(arr);
     const counts = {};
@@ -1185,22 +1300,16 @@ async function ledgerTagNames(root, strict) {
   const d = await ledgerTagData(root, strict);
   return d ? d.names : null;
 }
-// 先写临时文件再改名，避免程序被强关时留下半个 JSON；个别环境不允许覆盖时退回直接写。
+// 与其它落盘 JSON 一样走原子写（.tmp → .bak → 改名），统一由 atomicWrite 保证。
 async function writeTagBank(root, names, counts) {
   const clean = cleanTagNames(names);       // 统一按名称排序，与添加顺序无关
   const cleanCounts = {};
   for (const n of clean) cleanCounts[n] = Math.max(0, Number(counts && counts[n]) || 0);
-  const dest = tagBankPath(root), tmp = dest + '.tmp';
+  const dest = tagBankPath(root);
   const payload = JSON.stringify({ version: 2, tags: clean, counts: cleanCounts }, null, 2);
   // 内容没变就不写：刷新标签库时避免无谓的磁盘写入
   try { if (fss.readFileSync(dest, 'utf8') === payload) return clean; } catch {}
-  await fs.writeFile(tmp, payload);
-  try {
-    try { await fs.rename(tmp, dest); }
-    catch (err) { await fs.writeFile(dest, payload); }   // 个别环境不允许覆盖
-  } finally {
-    await fs.unlink(tmp).catch(() => {});                // 无论成败都不留 .tmp
-  }
+  await atomicWrite(dest, payload);
   return clean;
 }
 // 标签库 = 账本里「当前仍然存在」的标签快照：删掉某级标签后若全库不再使用即从库里消失。
@@ -1327,9 +1436,14 @@ async function scanLibrary(root) {
         groups
       });
     }
+    // 用「本次扫描得到的磁盘组集合」裁掉组已不在磁盘上的维护信息，
+    // 与 metaFromLedger 的读路径同一套判据；写回账本即完成孤立信息自愈。
+    const liveGroups = new Set();
+    for (const c of categories) for (const g of c.groups) liveGroups.add(g.rel);
+    const cleanMeta = pruneMetaMap(metaMap, root, liveGroups);
     const indexData = {
       name: libName || path.basename(root), updatedAt: Date.now(), root, rel: '',
-      metaVersion: 3, meta: metaMap,
+      metaVersion: 3, meta: cleanMeta,
       categories
     };
     // 账本随文库走（隐藏文件，不会被当作大类）
@@ -1346,6 +1460,199 @@ ipcMain.handle('lib:scan', async (e, root) => {
   if (!isAllowed(root)) return { error: '无权访问该目录' };
   return scanLibrary(root);
 });
+
+// ---------- 文库体检：只读出报告，绝不写入 / 移动 / 删除任何文件 ----------
+// 数据源是「文库自带账本」和「磁盘实际文件」两份快照，比对得到问题清单。
+// 特意不调用 scanLibrary / writeLedger / writeTagBank：那些会重写账本，体检必须零副作用。
+const INSPECT_MAX_ITEMS = 200;        // 每类明细最多返回条数，避免超大文库撑爆 IPC
+const INSPECT_MAX_DUP_GROUPS = 100;
+const INSPECT_HASH_MAX = 10000;       // 抽样哈希的候选文件上限，超出部分只在汇总里说明
+function inspectRel(root, p) {
+  if (!p || typeof p !== 'string') return '';
+  return path.relative(root, p).replace(/\\/g, '/');
+}
+function inspectLimited(list, item, counts, key) {
+  counts[key] = (counts[key] || 0) + 1;
+  if (list.length < INSPECT_MAX_ITEMS) list.push(item);
+}
+// 一次只读递归，得到 rel → {size,path}；隐藏项（账本 / 标签库 / 缓存）不参与对比
+async function inspectWalk(dir, root, out, ctx, depth = 0) {
+  if (depth > 8) return;
+  let ents;
+  try { ents = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+  for (const d of ents) {
+    ctx.check();
+    if (d.name.startsWith('.') || d.isSymbolicLink()) continue;
+    const full = path.join(dir, d.name);
+    let st;
+    try { st = await fs.stat(full); } catch { continue; }
+    if (st.isDirectory()) { await inspectWalk(full, root, out, ctx, depth + 1); continue; }
+    if (!st.isFile()) continue;
+    out.set(inspectRel(root, full), { size: st.size, path: full });
+    ctx.n++;
+    if (ctx.n % 200 === 0) ctx.prog(30, `扫描磁盘… 已发现 ${ctx.n} 个文件`);
+  }
+}
+// .thumbnails 单独统计（它是隐藏目录，不算「未收录文件」）
+async function inspectThumbCache(dir, ctx, acc, depth = 0) {
+  if (depth > 4) return;
+  let ents;
+  try { ents = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+  for (const d of ents) {
+    ctx.check();
+    if (d.isSymbolicLink()) continue;
+    const full = path.join(dir, d.name);
+    if (d.isDirectory()) { await inspectThumbCache(full, ctx, acc, depth + 1); continue; }
+    try { const st = await fs.stat(full); if (st.isFile()) { acc.files++; acc.size += st.size; } } catch {}
+  }
+}
+// 同大小的文件才可能是重复：读头 / 中 / 尾各 16KB 做 sha256 抽样，不做全文件哈希以免大库体检过慢
+async function inspectSampleHash(p, size) {
+  const CH = 16 * 1024;
+  const h = crypto.createHash('sha256');
+  const fh = await fs.open(p, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(CH * 3);
+    let off = 0;
+    const starts = [0, Math.max(0, Math.floor(size / 2) - CH / 2), Math.max(0, size - CH)];
+    for (const s of starts) {
+      const len = Math.min(CH, Math.max(0, size - s));
+      if (!len) continue;
+      const { bytesRead } = await fh.read(buf, off, len, s);
+      off += bytesRead;
+    }
+    h.update(buf.subarray(0, off));
+  } finally { await fh.close(); }
+  return h.digest('hex');
+}
+async function inspectLibrary(root, ctx) {
+  const { check, prog } = ctx;
+  check();
+  prog(2, '读取账本…');
+  const lp = path.join(root, '.library-index.json');
+  let led = null, ledgerOk = false, fromBackup = false, hasBackup = false;
+  try { hasBackup = fss.existsSync(lp + '.bak'); } catch {}
+  try { led = hydrateLedger(JSON.parse(await fs.readFile(lp, 'utf8')), root); ledgerOk = true; }
+  catch {
+    // 主账本损坏时尝试原子写留下的 .bak，并在报告里标明来源
+    try { led = hydrateLedger(JSON.parse(await fs.readFile(lp + '.bak', 'utf8')), root); ledgerOk = true; fromBackup = true; }
+    catch {}
+  }
+  const groups = [];
+  for (const c of (led && led.categories) || [])
+    for (const g of (c.groups || [])) groups.push(g);
+  const groupRels = new Set();
+  const ledgerRels = new Set();
+  const items = { duplicates: [], emptyGroups: [], badCovers: [], missingFiles: [], untrackedFiles: [], orphanMeta: [] };
+  const counts = {};
+  for (const g of groups) {
+    const gRel = inspectRel(root, g.path);
+    if (gRel) groupRels.add(gRel);
+    const files = g.files || [];
+    if (!files.length) inspectLimited(items.emptyGroups, { rel: gRel || g.rel || g.name }, counts, 'emptyGroups');
+    if (g.cover && !fss.existsSync(g.cover))
+      inspectLimited(items.badCovers, { group: gRel || g.name, rel: inspectRel(root, g.cover) }, counts, 'badCovers');
+    for (const f of files) {
+      const rel = inspectRel(root, f.path);
+      if (rel) ledgerRels.add(rel);
+    }
+  }
+  for (const key of Object.keys((led && led.meta) || {}))
+    if (!groupRels.has(key)) inspectLimited(items.orphanMeta, { rel: key }, counts, 'orphanMeta');
+
+  check();
+  prog(6, '扫描磁盘…');
+  const disk = new Map();
+  ctx.n = 0;
+  await inspectWalk(root, root, disk, ctx);
+  check();
+
+  // 账本 ↔ 磁盘比对（按已核对文件数推进进度 45→80）
+  let seen = 0;
+  const totalLedger = Math.max(1, ledgerRels.size);
+  for (const rel of ledgerRels) {
+    ctx.check();
+    if (!disk.has(rel)) inspectLimited(items.missingFiles, { rel }, counts, 'missingFiles');
+    seen++;
+    if (seen % 200 === 0) prog(45 + Math.round(35 * seen / totalLedger), `核对账本… ${seen} / ${ledgerRels.size} 条`);
+  }
+  for (const [rel, info] of disk) {
+    ctx.check();
+    if (!ledgerRels.has(rel)) inspectLimited(items.untrackedFiles, { rel, size: info.size }, counts, 'untrackedFiles');
+  }
+  check();
+
+  // 重复文件：先按 size 分桶，再对同桶文件做抽样哈希
+  prog(80, '比对重复文件…');
+  const bySize = new Map();
+  for (const [rel, info] of disk) {
+    if (!info.size) continue;
+    if (!bySize.has(info.size)) bySize.set(info.size, []);
+    bySize.get(info.size).push(rel);
+  }
+  const candidates = [];
+  for (const [size, rels] of bySize) if (rels.length > 1) for (const rel of rels) candidates.push({ size, rel });
+  const skippedHashes = Math.max(0, candidates.length - INSPECT_HASH_MAX);
+  const use = candidates.slice(0, INSPECT_HASH_MAX);
+  const byHash = new Map();
+  for (let i = 0; i < use.length; i++) {
+    ctx.check();
+    const { size, rel } = use[i];
+    let hash;
+    try { hash = await inspectSampleHash(disk.get(rel).path, size); } catch { continue; }
+    const key = size + ':' + hash;
+    if (!byHash.has(key)) byHash.set(key, { size, files: [] });
+    byHash.get(key).files.push(rel);
+    if (i % 100 === 0) prog(80 + Math.round(19 * i / Math.max(1, use.length)), `抽样比对… ${i} / ${use.length}`);
+  }
+  const dupGroups = [];
+  for (const g of byHash.values()) {
+    if (g.files.length < 2) continue;
+    g.waste = g.size * (g.files.length - 1);
+    dupGroups.push(g);
+  }
+  dupGroups.sort((a, b) => b.waste - a.waste);
+  counts.duplicates = dupGroups.length;
+  counts.duplicateWaste = dupGroups.reduce((s, g) => s + g.waste, 0);
+  for (const g of dupGroups.slice(0, INSPECT_MAX_DUP_GROUPS))
+    items.duplicates.push({ size: g.size, count: g.files.length, waste: g.waste,
+      files: g.files.slice(0, 8), more: Math.max(0, g.files.length - 8) });
+
+  check();
+  prog(99, '统计缩略图缓存…');
+  const thumbs = { files: 0, size: 0 };
+  await inspectThumbCache(path.join(root, '.thumbnails'), ctx, thumbs);
+  ctx.check();
+  prog(100, '体检完成');
+
+  let diskSize = 0;
+  for (const info of disk.values()) diskSize += info.size;
+  const name = (led && led.name) || path.basename(root);
+  return {
+    ok: true, root, name, at: Date.now(), readonly: true,
+    summary: {
+      categories: ((led && led.categories) || []).length,
+      groups: groups.length,
+      ledgerFiles: ledgerRels.size,
+      diskFiles: disk.size,
+      diskSize,
+      ledgerOk, fromBackup, hasBackup,
+      updatedAt: (led && led.updatedAt) || null
+    },
+    counts, items, thumbnails: thumbs,
+    limits: { perSection: INSPECT_MAX_ITEMS, dupGroups: INSPECT_MAX_DUP_GROUPS, hashCandidates: INSPECT_HASH_MAX },
+    skippedHashes
+  };
+}
+ipcMain.handle('lib:inspect', async (e, { root, taskId }) =>
+  runTask(e, taskId, '文库体检', async ({ report, check }) => {
+    if (!isAllowed(root)) return { error: '无权访问该目录' };
+    try {
+      const st = await fs.stat(root);
+      if (!st.isDirectory()) return { error: '文库路径不是文件夹' };
+      return await inspectLibrary(root, { check, prog: (pct, text) => report(pct, 100, text) });
+    } catch (err) { if (isTaskCancel(err)) return { cancelled: true }; return { error: err.message }; }
+  }));
 
 // 重新定位文库：换电脑 / 文库被搬走后，原路径失效时把它指到新位置
 // 只改登记表里的路径，不移动也不删除任何文件
@@ -1729,7 +2036,8 @@ ipcMain.handle('lib:create', async (e, { parentPath, name }) => {
 // asZip=false（默认）保持原行为 —— 整个文库（文件+账本）搬到新路径并更新注册表；
 // asZip=true 时原文库原地不动，只在目标位置生成「<库名>.zip」副本，供「转入」还原；
 // 传入 splitSize（字节）时启用分卷，按每卷目标大小切成多个独立可读的 .zip + 一份 .parts.json 清单。
-ipcMain.handle('lib:migrate', async (e, { oldPath, newParent, asZip, splitSize }) => {
+ipcMain.handle('lib:migrate', async (e, { oldPath, newParent, asZip, splitSize, taskId }) =>
+  runTask(e, taskId, asZip ? '创建压缩包副本' : '迁移文库', async ({ report, check }) => {
   if (!isAllowed(oldPath) || !isAllowed(newParent)) return { error: '无权访问该目录' };
   try {
     const libName = path.basename(oldPath);
@@ -1748,9 +2056,14 @@ ipcMain.handle('lib:migrate', async (e, { oldPath, newParent, asZip, splitSize }
       const st = await fs.stat(oldPath);
       if (!st.isDirectory()) return { error: '文库路径不是文件夹' };
       await fs.mkdir(newParent, { recursive: true });
+      check();
+      report(0, 100, '正在收集文件…');
+      const progress = (done, total, text) => report(done, total, text || '正在压缩…');
       const r = split
-        ? await zipTool.createSplitZip(oldPath, zipPath, split)
-        : await zipTool.createZip(oldPath, zipPath);
+        ? await zipTool.createSplitZip(oldPath, zipPath, split, progress)
+        : await zipTool.createZip(oldPath, zipPath, progress);
+      check();
+      report(100, 100, '完成');
       if (r.split)
         return { ok: true, zip: true, split: true, path: r.path, parts: r.parts, entries: r.entries, size: r.size };
       return { ok: true, zip: true, path: zipPath, entries: r.entries, size: r.size };
@@ -1758,12 +2071,15 @@ ipcMain.handle('lib:migrate', async (e, { oldPath, newParent, asZip, splitSize }
     const target = path.join(newParent, libName);
     if (fss.existsSync(target)) return { error: '目标位置已存在同名文件夹：' + target };
     await fs.mkdir(newParent, { recursive: true });
+    check();
+    report(0, 100, '正在整体迁移…');
     try {
       await fs.rename(oldPath, target);
     } catch (err) {
       if (err.code !== 'EXDEV') throw err;
       await moveAcrossDevices(oldPath, target);   // 跨盘：校验副本后才删源
     }
+    report(100, 100, '完成');
     // 更新账本里的 root
     try {
       const lp = path.join(target, '.library-index.json');
@@ -1776,13 +2092,14 @@ ipcMain.handle('lib:migrate', async (e, { oldPath, newParent, asZip, splitSize }
     if (lib) lib.path = target;
     writeRegistry(reg);
     return { ok: true, path: target };
-  } catch (err) { return { error: err.message }; }
-});
+  } catch (err) { if (isTaskCancel(err)) return { cancelled: true }; return { error: err.message }; }
+  }));
 
 // 转入文库：把「迁移 → 创建压缩包副本」生成的 .zip 解压成新文库。
 // 分卷副本可传 .parts.json 清单或任意一卷 .zip，自动找齐全套后依次解压到同一临时目录。
 // 新文库名 = 压缩包文件名去掉扩展名（分卷则取清单里的库名 / 卷名前缀）；失败不会留下半份文库。
-ipcMain.handle('lib:importArchive', async (e, { zipPath, parentPath }) => {
+ipcMain.handle('lib:importArchive', async (e, { zipPath, parentPath, taskId }) =>
+  runTask(e, taskId, '转入文库', async ({ report, check }) => {
   if (!isAllowed(zipPath) || !isAllowed(parentPath)) return { error: '无权访问该路径' };
   try {
     if (!/\.zip$/i.test(zipPath) && !/\.parts\.json$/i.test(zipPath))
@@ -1806,16 +2123,31 @@ ipcMain.handle('lib:importArchive', async (e, { zipPath, parentPath }) => {
       let r;
       if (splitInfo) {
         // 每卷都是「文库根下的相对路径」，禁用顶层目录剥离，否则只含同一大类的卷会被剥错一层。
+        // 进度以「卷」为单位，卷内条目进度折算成当前卷的小数部分；每卷开头都是取消检查点。
         let files = 0, bytes = 0;
-        for (const p of splitInfo.parts) {
-          const one = await zipTool.extractZip(p, tmp, { stripRoot: false });
+        const n = splitInfo.parts.length;
+        for (let i = 0; i < n; i++) {
+          check();
+          report(i, n, `第 ${i + 1} / ${n} 卷`);
+          const one = await zipTool.extractZip(splitInfo.parts[i], tmp, {
+            stripRoot: false,
+            checkCancel: check,
+            onProgress: (done, total, text) =>
+              report(i + (total ? done / total : 0), n, `第 ${i + 1} / ${n} 卷 · ${text}`)
+          });
           files += one.files;
           bytes += one.bytes;
         }
+        report(n, n, '解压完成');
         r = { files, bytes };
       } else {
-        r = await zipTool.extractZip(zipPath, tmp);
+        r = await zipTool.extractZip(zipPath, tmp, {
+          checkCancel: check,
+          onProgress: (done, total, text) => report(done, total, text)
+        });
       }
+      check();
+      report(1, 1, '正在重建账本…');
       await fs.mkdir(parentPath, { recursive: true });
       await moveInto(tmp, target);       // 同盘 rename，跨盘复制+校验后删临时目录
       const scanned = await scanLibrary(target);   // 以新位置重建账本（相对路径自动还原）
@@ -1827,12 +2159,13 @@ ipcMain.handle('lib:importArchive', async (e, { zipPath, parentPath }) => {
       return { ok: true, name, path: target, files: r.files, bytes: r.bytes, parts: splitInfo ? splitInfo.parts.length : 0 };
     } catch (err) {
       await fs.rm(target, { recursive: true, force: true }).catch(() => {});
+      if (isTaskCancel(err)) return { cancelled: true };
       return { error: err.message };
     } finally {
       await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
     }
-  } catch (err) { return { error: err.message }; }
-});
+  } catch (err) { if (isTaskCancel(err)) return { cancelled: true }; return { error: err.message }; }
+  }));
 
 // 新建大类：在文库根目录下创建一个空的大类文件夹（下次扫描即成为该文库的大类）
 // 此前大类只能由「新建组」或「批量添加」顺带创建，界面上没有独立入口。
@@ -1897,10 +2230,14 @@ ipcMain.handle('lib:createGroup', async (e, { root, categoryName, groupName }) =
 });
 
 // 向组内添加文件（移动：成功后原位置不再保留）
-ipcMain.handle('lib:addFiles', async (e, { groupPath, files }) => {
+ipcMain.handle('lib:addFiles', async (e, { groupPath, files, taskId }) =>
+  runTask(e, taskId, '添加文件到组', async ({ report, check }) => {
   if (!isAllowed(groupPath)) return { error: '无权访问该目录' };
   const results = { done: [], failed: [] };
-  for (const src of files) {
+  for (let i = 0; i < files.length; i++) {
+    const src = files[i];
+    check();
+    report(i + 1, files.length, path.basename(src));
     try {
       if (!isAllowed(src)) { results.failed.push({ src, reason: '无权访问该路径' }); continue; }
       if (isSamePath(path.resolve(path.dirname(src)), path.resolve(groupPath))) {
@@ -1920,8 +2257,9 @@ ipcMain.handle('lib:addFiles', async (e, { groupPath, files }) => {
       results.failed.push({ src, reason: err.message });
     }
   }
+  report(files.length, files.length, '完成');
   return results;
-});
+  }));
 
 // 更新账本中某个组的字段（标签/预览图共用）
 async function updateGroupMeta(root, groupPath, patch) {
@@ -2136,7 +2474,8 @@ async function expandBatchSources(sources, root) {
   return { files, failed, overflow, skipped };
 }
 
-ipcMain.handle('lib:batchAdd', async (e, payload) => {
+ipcMain.handle('lib:batchAdd', async (e, payload) =>
+  runTask(e, payload && payload.taskId, '批量添加（文件）', async ({ report, check }) => {
   const { root, target, sources, author, tags } = payload || {};
   if (!root || !isAllowed(root)) return { error: '无权访问该文库' };
   let rootStat;
@@ -2149,6 +2488,8 @@ ipcMain.handle('lib:batchAdd', async (e, payload) => {
   };
 
   // 1. 先展开待添加项：没有可添加文件时不新建空组
+  check();
+  report(0, 1, '正在展开待添加项…');
   const expanded = await expandBatchSources(sources, root);
   if (expanded.overflow) return { error: `一次最多添加 ${BATCH_MAX_FILES} 个文件，请分批操作` };
   if (!expanded.files.length) return { error: '没有可添加的文件（所选内容为空，或都在目标文库内部）' };
@@ -2193,12 +2534,16 @@ ipcMain.handle('lib:batchAdd', async (e, payload) => {
   let done = 0;
   const added = [];                 // 本批真正落地的文件路径，供界面「最近添加」记录用
   const failed = [...expanded.failed];
-  for (const src of expanded.files) {
+  const total = expanded.files.length;
+  for (let i = 0; i < total; i++) {
+    const src = expanded.files[i];
+    check();
+    report(i + 1, total, path.basename(src));
     const base = path.basename(src);
     const ext = path.extname(base);
     const stem = path.basename(base, ext);
-    let name = base, i = 1;
-    while (reserved.has(norm(name))) name = `${stem}_${i++}${ext}`;
+    let name = base, k = 1;
+    while (reserved.has(norm(name))) name = `${stem}_${k++}${ext}`;
     const dest = path.join(groupPath, name);
     try {
       await moveInto(src, dest);
@@ -2221,8 +2566,10 @@ ipcMain.handle('lib:batchAdd', async (e, payload) => {
     });
   } catch (err) { console.log('[批次] 组信息写入失败：' + err.message); }
 
+  check();
+  report(total, total, '完成');
   return { ok: true, root, groupPath, done, added, failed, skipped: expanded.skipped };
-});
+  }));
 
 // ---------- 批量添加（组）：每个文件/文件夹各建一个组，全部归入同一个大类 ----------
 // 与「批量添加（文件）」共用 createGroupFolder / moveInto / mergeMeta，但语义不同：
@@ -2230,7 +2577,8 @@ ipcMain.handle('lib:batchAdd', async (e, payload) => {
 //   · 多选文件夹 → 每个文件夹建一个同名组，把该文件夹里的「直属文件」移动进去
 //   · 文件夹内若还含子文件夹 → 视为失败并提示（组只放一层文件）；文件与文件夹混选 → 失败并提示
 //   · 所有新组都放进同一个目标大类；作者 / 标签写入每一个新组
-ipcMain.handle('lib:batchAddGroups', async (e, payload) => {
+ipcMain.handle('lib:batchAddGroups', async (e, payload) =>
+  runTask(e, payload && payload.taskId, '批量添加（组）', async ({ report, check }) => {
   const { root, target, sources, author, tags } = payload || {};
   if (!root || !isAllowed(root)) return { error: '无权访问该文库' };
   let rootStat;
@@ -2289,7 +2637,11 @@ ipcMain.handle('lib:batchAddGroups', async (e, payload) => {
   const failed = [];
   let skipped = 0;
 
-  for (const it of items) {
+  const totalGroups = items.length;
+  for (let gi = 0; gi < totalGroups; gi++) {
+    const it = items[gi];
+    check();
+    report(gi + 1, totalGroups, path.basename(it.src));
     // 源在目标文库内部 → 跳过，避免把已归档内容再搬一次
     if (inside(it.src)) { skipped++; continue; }
     // 组名与来源同名：文件用不含扩展名的文件名，文件夹用文件夹名
@@ -2345,8 +2697,10 @@ ipcMain.handle('lib:batchAddGroups', async (e, payload) => {
     groups.push(groupPath);
   }
 
+  check();
+  report(totalGroups, totalGroups, '完成');
   return { ok: true, root, categoryName, groups, done: groups.length, added, failed, skipped };
-});
+  }));
 
 // Windows 的 NTFS 不区分大小写：仅改大小写时 existsSync(新名) 也会返回 true，
 // 若直接当成"同名冲突"拦下，「小说test → 小说Test」会被误报成"目标位置已存在同名"。

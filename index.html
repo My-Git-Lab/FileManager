@@ -71,6 +71,7 @@
           </div>
           <div class="lp-btn-row">
             <button id="btn-clear-thumbs" title="清除所有文库的图片缩略图缓存，释放磁盘空间">清除缩略图缓存</button>
+            <button id="btn-lib-inspect" title="只读检查当前文库并出报告：重复文件、空组、失效封面、账本与磁盘不一致、缓存大小。不改动任何文件">文库体检</button>
           </div>
         </section>
 
@@ -214,6 +215,12 @@
     </div>
   </div>
 
+  <!-- 长任务进度浮层：压缩 / 转入 / 批量添加期间显示，独立于弹窗，可随时取消 -->
+  <div id="task-progress" class="hidden">
+    <div class="tp-head"><span id="tp-label">正在处理…</span><span id="tp-percent">0%</span></div>
+    <div class="tp-bar"><i id="tp-fill"></i></div>
+    <div class="tp-foot"><span id="tp-text">准备中…</span><button id="tp-cancel" type="button">取消</button></div>
+  </div>
   <div id="toast" class="hidden"></div>
 
   <script src="renderer.js"></script>

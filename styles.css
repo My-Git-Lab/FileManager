@@ -11,7 +11,9 @@
   --hover: #f0f3f8;
   --selected: #dbe7fd;
   --danger: #d93025;
-  --tag-wall-color: #ff9fd6;  /* 爱心墙文字 / 组卡片标签角标共用：满回路暖粉 */
+  --tag-wall-color: #ff9fd6;  /* 标签统一暖粉：爱心墙文字 / 角标圆点 / 胶囊边框 */
+  --tag-color-ink: #a83d73;   /* 同色系深暖粉：胶囊文字 / 选中底色，保证浅底上的可读性 */
+  --tag-color-soft: #ffe9f5;  /* 浅粉底：胶囊 hover */
   --left-w: 300px;
   --right-w: 300px;
 
@@ -830,22 +832,50 @@ button { font-family: inherit; }
 }
 #toast.error { background: var(--danger); }
 
+/* 长任务进度浮层：右下角卡片，弹窗期间也可见，可随时取消 */
+#task-progress {
+  position: fixed; right: 20px; bottom: 20px; z-index: 250;
+  width: 340px; max-width: calc(100vw - 40px);
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 10px; padding: 12px 14px;
+  box-shadow: 0 10px 32px rgba(0, 0, 0, .18);
+  font-size: var(--fs-base); color: var(--text);
+}
+.tp-head { display: flex; justify-content: space-between; gap: 10px; font-weight: var(--fw-strong); margin-bottom: 8px; }
+#tp-percent { color: var(--accent); font-variant-numeric: tabular-nums; }
+.tp-bar { height: 6px; border-radius: 4px; background: var(--hover); overflow: hidden; }
+#tp-fill { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 4px; transition: width .12s linear; }
+.tp-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 9px; }
+#tp-text {
+  flex: 1; min-width: 0; font-size: var(--fs-sm); color: var(--text-sub);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#tp-cancel {
+  flex: 0 0 auto; padding: 3px 10px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--panel-2); color: var(--text);
+  cursor: pointer; font-size: var(--fs-sm);
+}
+#tp-cancel:hover { background: var(--hover); }
+#tp-cancel:disabled { opacity: .6; cursor: default; }
+
 /* ========== 文库：标签 / 预览图网格 / 分页 ========== */
 /* 标签筛选 chips（左侧） */
 .tag-chips {
   display: flex; flex-wrap: wrap; gap: 4px;
   padding: 6px 2px;
 }
+/* 暖粉是标签的统一「标识色」，但 #ff9fd6 在近白底上对比度不足 2:1，看不清文字；
+   因此文字与选中底色用同色系深一档的 --tag-color-ink（约 5.7:1），边框 / 圆点仍用统一暖粉。 */
 .tag-chip {
   display: inline-flex; align-items: center; gap: 3px;
   padding: 2px 8px; border-radius: 10px;
   font-size: var(--fs-xs); cursor: pointer; user-select: none;
   background: var(--panel-2); border: 1px solid var(--tag-wall-color);
-  color: var(--tag-wall-color);
+  color: var(--tag-color-ink);
 }
-.tag-chip[style] { border-color: var(--tag-wall-color); color: var(--tag-wall-color); }
-.tag-chip:hover { filter: brightness(1.08); }
-.tag-chip.active { background: var(--tag-wall-color); color: #fff; border-color: transparent; }
+.tag-chip:hover { background: var(--tag-color-soft); }
+.tag-chip.active { background: var(--tag-color-ink); color: #fff; border-color: transparent; }
+.tag-chip.active:hover { background: var(--tag-color-ink); }
 .tag-chip.mini { padding: 1px 6px; font-size: var(--fs-xs); cursor: default; }
 .tag-x {
   font-style: normal; margin-left: 3px; opacity: .7;
@@ -1071,6 +1101,30 @@ button { font-family: inherit; }
 }
 #modal.wide #modal-buttons { flex: 0 0 auto; }
 #modal-buttons button:disabled { opacity: .6; cursor: default; filter: none; }
+
+/* 文库体检报告（只读）：宽屏弹窗内的概览与分区清单，没有任何处理按钮 */
+.ir-top { margin-bottom: 10px; }
+.ir-summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 8px; }
+.ir-kv { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.ir-kv b { display: block; font-size: var(--fs-lg); font-weight: var(--fw-strong); color: var(--text); }
+.ir-kv i { font-style: normal; font-size: var(--fs-xs); color: var(--text-sub); }
+.ir-meta { font-size: var(--fs-xs); color: var(--text-sub); margin-bottom: 10px; line-height: 1.6; }
+.ir-meta b { color: var(--text); }
+.ir-sec { border-top: 1px solid var(--border); padding-top: 10px; margin-top: 10px; }
+.ir-h { display: flex; align-items: center; gap: 8px; font-size: var(--fs-base); font-weight: var(--fw-strong); color: var(--text); }
+.ir-count { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 1px 8px; font-size: var(--fs-xs); color: var(--text-sub); font-weight: var(--fw-normal); }
+.ir-hint { font-size: var(--fs-xs); color: var(--text-sub); margin: 4px 0 8px; line-height: 1.55; }
+.ir-clean { font-size: var(--fs-sm); color: var(--text-sub); padding: 4px 0 6px; }
+.ir-list { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
+.ir-item { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px; }
+.ir-main { font-size: var(--fs-sm); color: var(--text); word-break: break-all; }
+.ir-sub { font-size: var(--fs-xs); color: var(--text-sub); margin-top: 2px; }
+.ir-paths { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px; }
+.ir-paths span { font-size: var(--fs-xs); color: var(--text-sub); background: var(--panel); border: 1px solid var(--border); border-radius: 5px; padding: 1px 6px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ir-paths i { font-style: normal; font-size: var(--fs-xs); color: var(--text-sub); }
+.ir-more { font-size: var(--fs-xs); color: var(--text-sub); margin-top: 6px; }
+.ir-kvline { font-size: var(--fs-sm); color: var(--text-sub); line-height: 1.8; }
+.ir-kvline b { color: var(--text); }
 
 .ba-sec {
   border: 1px solid var(--border);
@@ -1388,10 +1442,11 @@ body[data-section="records"] #history-box { flex: 1 1 auto; max-height: none; }
   display: inline-flex; align-items: center; gap: 6px;
   padding: 6px 12px; border-radius: 18px;
   border: 1px solid var(--tag-wall-color);
-  color: var(--tag-wall-color); background: var(--panel-2);
+  color: var(--tag-color-ink); background: var(--panel-2);
   font-size: var(--fs-base);
 }
-.tw-chip i { font-style: normal; font-size: var(--fs-xs); color: var(--text-weak); }
+.tw-chip i { font-style: normal; font-size: var(--fs-xs); color: var(--text-sub); }
+.tw-chip.tw-clickable:hover { background: var(--tag-color-soft); }
 .tw-cloud { display: flex; justify-content: center; width: 100%; margin: 10px auto 0; }
 /* 爱心词云：宽度由渲染层按条目数量动态给（内联 width），max-width 兜住窄窗口；
    container-type 让内部 cqw 字号随容器等比缩放，布局（相对坐标）与显示始终一致 */

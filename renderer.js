@@ -17,19 +17,107 @@ const RECENT_MAX = 15;
 const TEXT_FONT_MIN = 10, TEXT_FONT_MAX = 32, TEXT_FONT_STEP = 2;
 const TEXT_FONT_DEFAULT = 13;
 
+// ---------- 本地设置：单键存储 + 版本号 + 启动校验 ----------
+// 以前字号、搜索模式、栏宽、上次文库、历史各占一个 fm_* 键，没有版本、没有校验，
+// 换机器或文库被搬走后容易指向失效路径。现在合并成 fm_state 一个对象：旧键一次性迁移后删除，
+// 字段类型 / 范围 / 数组长度统一在这里归一，启动时再校验一次「上次文库」是否仍然有效。
+const FM_STORE_KEY = 'fm_state';
+const FM_STORE_VERSION = 1;
+const SPLITTER_MIN = 190, SPLITTER_MAX = 560;
+const FM_LEGACY_KEYS = {
+  openHistory: 'fm_open_history', recentAdded: 'fm_recent_added',
+  recentHidden: 'fm_recent_hidden', historyHidden: 'fm_history_hidden',
+  searchMode: 'fm_search_mode', libRoot: 'fm_lib_root',
+  textFontSize: 'fm_text_font_size', leftW: 'fm_left_w', rightW: 'fm_right_w'
+};
+function defaultLocalStore() {
+  return {
+    version: FM_STORE_VERSION,
+    openHistory: [], recentAdded: [],
+    recentHidden: false, historyHidden: false,
+    searchMode: 'cat', libRoot: null,
+    textFontSize: TEXT_FONT_DEFAULT, leftW: null, rightW: null
+  };
+}
+let LOCAL_STORE_REPAIRED = 0;
+function loadLocalStore() {
+  const out = defaultLocalStore();
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem(FM_STORE_KEY) || 'null'); } catch {}
+  // 版本号不匹配视为结构不兼容：从默认值开始，并再尝试一次旧键迁移
+  const src = raw && typeof raw === 'object' && raw.version === FM_STORE_VERSION ? raw : {};
+  const merged = {};
+  for (const [k, oldKey] of Object.entries(FM_LEGACY_KEYS)) {
+    let v = src[k];
+    if (v === undefined) {
+      let old = null;
+      try { old = localStorage.getItem(oldKey); } catch {}
+      if (old !== null) {
+        if (k === 'openHistory' || k === 'recentAdded') { try { v = JSON.parse(old); } catch { v = null; } }
+        else if (['textFontSize', 'leftW', 'rightW'].includes(k)) v = Number(old);
+        else if (k === 'recentHidden' || k === 'historyHidden') v = old === '1';
+        else v = old;
+      }
+    }
+    merged[k] = v === undefined ? out[k] : v;
+  }
+  let repaired = 0;
+  const cleanList = (v, max) => {
+    if (!Array.isArray(v)) { repaired++; return []; }
+    const list = v.filter(x => x && typeof x === 'object' && typeof x.path === 'string').slice(0, max);
+    repaired += v.length - list.length;
+    return list;
+  };
+  const numInRange = (v, lo, hi, fallback) => {
+    const n = Number(v);
+    if (Number.isFinite(n) && n >= lo && n <= hi) return n;
+    if (v !== null && v !== undefined && v !== fallback) repaired++;
+    return fallback;
+  };
+  out.openHistory = cleanList(merged.openHistory, 50);
+  out.recentAdded = cleanList(merged.recentAdded, RECENT_MAX);
+  for (const k of ['recentHidden', 'historyHidden']) {
+    out[k] = merged[k] === true;
+    if (merged[k] !== out[k]) repaired++;
+  }
+  out.searchMode = ['cat', 'tag', 'author'].includes(merged.searchMode) ? merged.searchMode : 'cat';
+  if (out.searchMode !== merged.searchMode) repaired++;
+  out.libRoot = typeof merged.libRoot === 'string' && merged.libRoot.trim() ? merged.libRoot : null;
+  if (out.libRoot !== merged.libRoot) repaired++;
+  out.textFontSize = numInRange(merged.textFontSize, TEXT_FONT_MIN, TEXT_FONT_MAX, TEXT_FONT_DEFAULT);
+  for (const k of ['leftW', 'rightW']) {
+    const n = Number(merged[k]);
+    out[k] = Number.isFinite(n) && n >= SPLITTER_MIN && n <= SPLITTER_MAX ? Math.round(n) : null;
+    if (out[k] === null && merged[k] !== null && merged[k] !== undefined) repaired++;
+  }
+  try {
+    localStorage.setItem(FM_STORE_KEY, JSON.stringify(out));
+    for (const oldKey of Object.values(FM_LEGACY_KEYS)) localStorage.removeItem(oldKey);
+  } catch {}
+  LOCAL_STORE_REPAIRED = repaired;
+  return out;
+}
+const localStore = loadLocalStore();
+// 只接受已声明字段，防止以后又散出新的 localStorage 键
+function setLocal(key, value) {
+  if (!(key in localStore)) return;
+  localStore[key] = value;
+  try { localStorage.setItem(FM_STORE_KEY, JSON.stringify(localStore)); } catch {}
+}
+function getLocal(key) { return localStore[key]; }
+
 // ---------- 全局状态 ----------
 const state = {
   homeDirs: {},
-  openHistory: JSON.parse(localStorage.getItem('fm_open_history') || '[]'),
+  openHistory: localStore.openHistory,
   // 「最近添加」：通过「添加文件 / 批量添加」导入文库的文件，最多 RECENT_MAX 条
-  recentAdded: JSON.parse(localStorage.getItem('fm_recent_added') || '[]'),
-  recentHidden: localStorage.getItem('fm_recent_hidden') === '1',
-  historyHidden: localStorage.getItem('fm_history_hidden') === '1',
+  recentAdded: localStore.recentAdded,
+  recentHidden: localStore.recentHidden,
+  historyHidden: localStore.historyHidden,
   // 中间阅览区当前视图：libs 全部文库 | lib 单个文库首页 | cat 大类 | group 组 | search 检索结果
   view: 'libs',
   // 检索方式：cat 按分类 | tag 按标签 | author 按作者（三态循环）
-  searchMode: ['cat', 'tag', 'author'].includes(localStorage.getItem('fm_search_mode'))
-    ? localStorage.getItem('fm_search_mode') : 'cat',
+  searchMode: localStore.searchMode,
   // 跨库综合检索（v0.4.3 搜索功能区）：范围为全部文库
   advName: '',                                        // 按名称关键词
   advLevels: new Set(['group', 'file']),              // 搜索层级（组 / 文件，可多选）
@@ -46,7 +134,7 @@ const state = {
   // 是否正在用输入法打字（拼音选字中）
   composing: false,
   // 文库
-  libRoot: localStorage.getItem('fm_lib_root') || null,
+  libRoot: localStore.libRoot,
   libData: null,
   libLibraries: [],             // 注册表中的所有文库（含统计信息）
   libSel: null,                 // { type: 'category'|'group', data }
@@ -59,10 +147,7 @@ const state = {
   libPageNum: 1,                // 大类组网格当前页
   libPreviewFile: null,         // 正在预览的文件（组内或搜索结果）
   // 文本预览字号（px）：放大 / 缩小按钮调整，跨会话保留
-  textFontSize: (() => {
-    const n = Number(localStorage.getItem('fm_text_font_size'));
-    return Number.isFinite(n) && n >= TEXT_FONT_MIN && n <= TEXT_FONT_MAX ? n : TEXT_FONT_DEFAULT;
-  })(),
+  textFontSize: localStore.textFontSize,
   // 左侧功能导航当前区块：dashboard 仪表盘 | workbench 文库操作 | search 搜索 | records 记录
   // 每次启动都从「文库操作」开始，不记忆上次选择
   section: 'workbench',
@@ -530,6 +615,7 @@ function showModal(title, bodyHTML, onOK, okText = '确定', onCancel = null, op
   $('#modal-body').innerHTML = bodyHTML;
   $('#modal-ok').textContent = okText;
   $('#modal-ok').disabled = false;
+  $('#modal-cancel').classList.remove('hidden');   // 上一个弹窗可能隐藏了它（如体检报告只有「关闭」）
   // 宽屏模式用于内容较多的表单（如「批量添加」）
   $('#modal').classList.toggle('wide', !!opts.wide);
   $('#modal-mask').classList.remove('hidden');
@@ -552,6 +638,58 @@ function showModal(title, bodyHTML, onOK, okText = '确定', onCancel = null, op
   }
 }
 function hideModal() { $('#modal-mask').classList.add('hidden'); }
+
+// ---------- 长任务：进度浮层与取消 ----------
+// 发起带 taskId 的 invoke 前先显示浮层；主进程按固定通道推 task:progress。
+// 取消只置标志，真正的中断发生在主进程最近的检查点，invoke 最终以 { cancelled: true } 返回；
+// 各调用处据此保持弹窗打开、不清状态、不做后续登记，半成品由主进程清理。
+let taskSeq = 0;
+let activeTask = null;
+function makeTaskId() { return 'fm-task-' + Date.now() + '-' + (++taskSeq); }
+function showTaskUI(label) {
+  $('#tp-label').textContent = label;
+  $('#tp-percent').textContent = '0%';
+  $('#tp-fill').style.width = '0%';
+  $('#tp-text').textContent = '准备中…';
+  const btn = $('#tp-cancel');
+  btn.disabled = false;
+  btn.textContent = '取消';
+  $('#task-progress').classList.remove('hidden');
+}
+function updateTaskUI(p) {
+  const pct = Math.max(0, Math.min(100, Number(p.percent) || 0));
+  $('#tp-label').textContent = p.label || $('#tp-label').textContent;
+  $('#tp-percent').textContent = pct + '%';
+  $('#tp-fill').style.width = pct + '%';
+  $('#tp-text').textContent = String(p.text || '');
+}
+function hideTaskUI() { $('#task-progress').classList.add('hidden'); }
+window.api.onTaskProgress(p => {
+  if (activeTask && p.id === activeTask.id) updateTaskUI(p);
+});
+$('#tp-cancel').onclick = async () => {
+  if (!activeTask || activeTask.cancelling) return;
+  activeTask.cancelling = true;
+  const btn = $('#tp-cancel');
+  btn.disabled = true;
+  btn.textContent = '正在取消…';
+  $('#tp-text').textContent = '正在取消，等待当前步骤结束…';
+  try { await window.api.taskCancel(activeTask.id); } catch {}
+};
+async function runLongTask(label, invokeFn) {
+  const id = makeTaskId();
+  activeTask = { id, cancelling: false };
+  showTaskUI(label);
+  try {
+    return (await invokeFn(id)) || {};
+  } catch (err) {
+    toast('任务失败：' + (err && err.message ? err.message : String(err)), true);
+    return { error: '任务失败' };
+  } finally {
+    activeTask = null;
+    hideTaskUI();
+  }
+}
 $('#modal-mask').addEventListener('mousedown', (e) => {
   if (e.target.id !== 'modal-mask' || $('#modal').classList.contains('wide')) return;
   hideModal();
@@ -721,7 +859,7 @@ function addOpenHistory(e) {
   state.openHistory = state.openHistory.filter(x => x.path !== e.path);
   state.openHistory.unshift({ path: e.path, name: e.name, category: e.category });
   if (state.openHistory.length > 50) state.openHistory.length = 50;
-  localStorage.setItem('fm_open_history', JSON.stringify(state.openHistory));
+  setLocal('openHistory', state.openHistory);
   renderHistory();
 }
 function renderHistory() {
@@ -751,7 +889,7 @@ function renderHistory() {
 }
 function removeOpenHistory(p) {
   state.openHistory = state.openHistory.filter(x => x.path !== p);
-  localStorage.setItem('fm_open_history', JSON.stringify(state.openHistory));
+  setLocal('openHistory', state.openHistory);
   renderHistory();
 }
 $('#btn-clear-history').onclick = () => clearHistoryRecords();
@@ -759,7 +897,7 @@ function clearHistoryRecords() {
   if (!state.openHistory.length) { toast('历史记录已经是空的'); return; }
   showModal('清空历史记录', `<div class="hint">确定清空全部 ${state.openHistory.length} 条历史记录？此操作不可恢复。</div>`, async () => {
     state.openHistory = [];
-    localStorage.setItem('fm_open_history', '[]');
+    setLocal('openHistory', []);
     renderHistory();
     if (state.section === 'records') renderRecordsStage();
     toast('历史记录已清空');
@@ -796,14 +934,14 @@ function addRecentAdded(paths, libNameOrRoot) {
     });
   }
   if (state.recentAdded.length > RECENT_MAX) state.recentAdded.length = RECENT_MAX;
-  localStorage.setItem('fm_recent_added', JSON.stringify(state.recentAdded));
+  setLocal('recentAdded', state.recentAdded);
   if (state.section === 'records') renderRecordsStage();
 }
 function clearRecentAdded() {
   if (!state.recentAdded.length) { toast('「最近添加」已经是空的'); return; }
   showModal('清空最近添加', `<div class="hint">确定清空全部 ${state.recentAdded.length} 条「最近添加」记录？此操作只清记录，不会删除文件。</div>`, async () => {
     state.recentAdded = [];
-    localStorage.setItem('fm_recent_added', '[]');
+    setLocal('recentAdded', []);
     if (state.section === 'records') renderRecordsStage();
     toast('「最近添加」已清空');
   }, '清空');
@@ -1589,7 +1727,7 @@ function renderRecordsStage() {
   const tglR = $('#rec-toggle-recent');
   if (tglR) tglR.onclick = () => {
     state.recentHidden = !state.recentHidden;
-    localStorage.setItem('fm_recent_hidden', state.recentHidden ? '1' : '0');
+    setLocal('recentHidden', state.recentHidden);
     renderRecordsStage();
   };
   const clrR = $('#rec-clear-recent');
@@ -1714,7 +1852,7 @@ function stepPreview(delta) {
 function applyTextFontSize() {
   const px = state.textFontSize;
   document.documentElement.style.setProperty('--fm-text-font-size', px + 'px');
-  localStorage.setItem('fm_text_font_size', String(px));
+  setLocal('textFontSize', px);
   const zin = $('#btn-text-zoom-in'), zout = $('#btn-text-zoom-out');
   if (!zin || !zout) return;
   zin.disabled = px >= TEXT_FONT_MAX;
@@ -2093,7 +2231,7 @@ async function navRestore(snap) {
     if (snap.libRoot !== state.libRoot) {
       state.libRoot = snap.libRoot;
       if (snap.libRoot) {
-        localStorage.setItem('fm_lib_root', snap.libRoot);
+        setLocal('libRoot', state.libRoot || null);
         await loadLibrary(true);
       } else {
         state.libData = null;
@@ -2277,7 +2415,7 @@ async function opDelete(t) {
       // 删的是当前文库时，内存状态与本地「上次使用的文库」一起清掉，避免指向回收站里的目录
       if (state.libRoot && String(state.libRoot).toLowerCase() === String(t.path).toLowerCase()) {
         state.libRoot = null;
-        localStorage.removeItem('fm_lib_root');
+        setLocal('libRoot', null);
         state.libData = null;
         state.libSel = null;
         state.libPreviewFile = null;
@@ -2423,7 +2561,7 @@ function rebaseHistory(oldRoot, newRoot) {
     return h;
   });
   if (changed) {
-    localStorage.setItem('fm_open_history', JSON.stringify(state.openHistory));
+    setLocal('openHistory', state.openHistory);
     renderHistory();
   }
 }
@@ -2434,7 +2572,7 @@ async function refreshAfterOp(t, newPath) {
       // 只有当前正打开的文库被改名时才切换；否则不要莫名跳到别的文库
       if (state.libRoot && String(state.libRoot).toLowerCase() === String(t.path).toLowerCase()) {
         state.libRoot = newPath;
-        localStorage.setItem('fm_lib_root', newPath);
+        setLocal('libRoot', newPath);
       }
     }
     await loadLibList();
@@ -2465,7 +2603,7 @@ function renderSearchMode() {
 }
 $('#btn-search-mode').onclick = () => {
   state.searchMode = SEARCH_MODE_NEXT[state.searchMode];
-  localStorage.setItem('fm_search_mode', state.searchMode);
+  setLocal('searchMode', state.searchMode);
   // 三种检索方式互斥，切换时清掉其他方式的筛选条件
   state.libCatFilter = '全部';
   state.libTagFilter = null;
@@ -2487,7 +2625,7 @@ function applyHistoryHidden() {
 }
 $('#btn-toggle-history').onclick = () => {
   state.historyHidden = !state.historyHidden;
-  localStorage.setItem('fm_history_hidden', state.historyHidden ? '1' : '0');
+  setLocal('historyHidden', state.historyHidden);
   applyHistoryHidden();
 };
 
@@ -2500,13 +2638,18 @@ function findGroup(libData, groupPath) {
   return null;
 }
 
+let libRootRepairNotified = false;
 async function loadLibList() {
   state.libLibraries = await window.api.libList();
   const cur = state.libLibraries.find(l => l.path === state.libRoot);
   if (!cur || !cur.exists) {
     const first = state.libLibraries.find(l => l.exists);
     state.libRoot = first ? first.path : null;
-    if (state.libRoot) localStorage.setItem('fm_lib_root', state.libRoot);
+    setLocal('libRoot', state.libRoot);   // 失效路径从本地设置里清掉，不再残留
+    if (cur && !cur.exists && !libRootRepairNotified) {
+      libRootRepairNotified = true;
+      toast('上次使用的文库路径已失效，已从本地设置中清除', true);
+    }
   }
   renderLibCard();
 }
@@ -2570,7 +2713,7 @@ async function loadLibrary(silent = false) {
 async function selectLibrary(p) {
   state.cardSel = null;
   state.libRoot = p;
-  localStorage.setItem('fm_lib_root', p);
+  setLocal('libRoot', p);
   state.libSel = null;
   state.libExpanded.clear();
   state.libTagFilter = null;
@@ -3234,7 +3377,7 @@ function openLibCreateModal(prev = {}) {
     const r = await window.api.libCreate(parentPath, name);
     if (r.error) { toast(r.error, true); return true; }
     state.libRoot = r.path;
-    localStorage.setItem('fm_lib_root', r.path);
+    setLocal('libRoot', r.path);
     state.libSel = null;
     state.libExpanded.clear();
     state.libTagFilter = null;
@@ -3277,8 +3420,9 @@ function openLibMigrateModal(prev = {}) {
       const okBtn = $('#modal-ok');
       okBtn.disabled = true;
       try {
-        if (asZip) toast(splitSize ? '正在分卷生成文库副本压缩包，请稍候…' : '正在生成文库副本压缩包，请稍候…');
-        const r = await window.api.libMigrate(state.libRoot, newParent, asZip, splitSize);
+        const r = await runLongTask(asZip ? '创建压缩包副本' : '迁移文库',
+          (id) => window.api.libMigrate(state.libRoot, newParent, asZip, splitSize, id));
+        if (r.cancelled) { toast('任务已取消'); return true; }
         if (r.error) { toast(r.error, true); return true; }
         if (r.zip) {
           if (r.split) toast(`文库副本已分为 ${r.parts} 卷：${r.path}（${r.entries} 项，${fmtSize(r.size)}）`);
@@ -3286,7 +3430,7 @@ function openLibMigrateModal(prev = {}) {
           return;   // 原文库未移动，不切换当前文库
         }
         state.libRoot = r.path;
-        localStorage.setItem('fm_lib_root', r.path);
+        setLocal('libRoot', r.path);
         state.libSel = null;
         state.libExpanded.clear();
         state.libPageNum = 1;
@@ -3328,11 +3472,12 @@ function openLibImportModal(prev = {}) {
       const okBtn = $('#modal-ok');
       okBtn.disabled = true;
       try {
-        toast('正在解压并登记新文库，请稍候…');
-        const r = await window.api.libImportArchive(zipPath, parentPath);
+        const r = await runLongTask('转入文库',
+          (id) => window.api.libImportArchive(zipPath, parentPath, id));
+        if (r.cancelled) { toast('任务已取消'); return true; }
         if (r.error) { toast(r.error, true); return true; }
         state.libRoot = r.path;
-        localStorage.setItem('fm_lib_root', r.path);
+        setLocal('libRoot', r.path);
         state.libSel = null;
         state.libExpanded.clear();
         state.libGroupsExpanded.clear();
@@ -3360,6 +3505,72 @@ function openLibImportModal(prev = {}) {
   };
 }
 $('#btn-lib-import').onclick = () => openLibImportModal();
+
+// ---------- 文库体检：只读报告 ----------
+// 主进程只做 stat / readdir / 抽样读取，不写任何文件；这里也只负责展示，不提供任何处理按钮。
+function inspectSectionHTML(title, hint, rows, total, limit) {
+  const head = `<div class="ir-sec"><div class="ir-h">${escapeHtml(title)}<span class="ir-count">${total}</span></div>`
+    + `<div class="ir-hint">${escapeHtml(hint)}</div>`;
+  if (!total) return head + '<div class="ir-clean">✓ 未发现问题</div></div>';
+  const more = total > rows.length
+    ? `<div class="ir-more">还有 ${total - rows.length} 条未显示（每类最多 ${limit} 条）</div>` : '';
+  return head + `<div class="ir-list">${rows.map(x => `<div class="ir-item">${x}</div>`).join('')}</div>` + more + '</div>';
+}
+function inspectPathsHTML(files, more) {
+  return `<div class="ir-paths">${(files || []).map(f =>
+    `<span title="${escapeHtml(f)}">${escapeHtml(f)}</span>`).join('')}`
+    + (more ? `<i>另有 ${more} 个</i>` : '') + '</div>';
+}
+function inspectReportHTML(r) {
+  const s = r.summary || {}, c = r.counts || {}, it = r.items || {}, L = r.limits || {};
+  const cap = L.perSection || 200;
+  const kv = (v, k) => `<div class="ir-kv"><b>${escapeHtml(String(v))}</b><i>${escapeHtml(k)}</i></div>`;
+  const issues = ['duplicates', 'emptyGroups', 'badCovers', 'missingFiles', 'untrackedFiles', 'orphanMeta']
+    .reduce((n, k) => n + (Number(c[k]) || 0), 0);
+  const ledgerState = !s.ledgerOk ? '主账本与 .bak 都无法解析'
+    : s.fromBackup ? '主账本损坏，本次由 .library-index.json.bak 读取' : '正常';
+  const ledgerNote = s.fromBackup ? ' · 建议重新扫描以重建主账本' : (s.hasBackup ? ' · 有 .bak 备份' : '');
+  return `
+    <div class="ir-top hint">只读检查完成 · 未移动 / 删除 / 重写任何文件；报告仅在当前窗口显示，不写入磁盘。</div>
+    <div class="ir-summary">
+      ${kv(s.categories || 0, '大类')}${kv(s.groups || 0, '文件组')}
+      ${kv(s.ledgerFiles || 0, '账本记录文件')}${kv(s.diskFiles || 0, '磁盘实际文件')}
+      ${kv(fmtSize(s.diskSize || 0), '文件总大小')}${kv(issues, '发现条目')}
+    </div>
+    <div class="ir-meta">文库：<b>${escapeHtml(r.name || '')}</b> · 账本状态：${escapeHtml(ledgerState + ledgerNote)}
+      · 账本更新：${escapeHtml(s.updatedAt ? fmtDate(s.updatedAt) : '—')}
+      · 检查时间：${escapeHtml(fmtDate(r.at))}</div>
+    ${inspectSectionHTML('重复文件（组）',
+      `按大小 + 头/中/尾抽样哈希比对；共 ${c.duplicates || 0} 组，理论上可省 ${fmtSize(c.duplicateWaste || 0)}。仅作提示，请人工核对。`,
+      (it.duplicates || []).map(g => `<div class="ir-main">${fmtSize(g.size)} × ${g.count} 个文件 · 可省 ${fmtSize(g.waste)}</div>`
+        + inspectPathsHTML(g.files, g.more)), c.duplicates || 0, L.dupGroups || 100)}
+    ${inspectSectionHTML('空组', '账本里没有任何文件的组。',
+      (it.emptyGroups || []).map(x => `<div class="ir-main">${escapeHtml(x.rel)}</div>`), c.emptyGroups || 0, cap)}
+    ${inspectSectionHTML('失效封面', '组记录的预览图在磁盘上已不存在。',
+      (it.badCovers || []).map(x => `<div class="ir-main">${escapeHtml(x.group)}</div>`
+        + `<div class="ir-paths"><span>${escapeHtml(x.rel)}</span></div>`), c.badCovers || 0, cap)}
+    ${inspectSectionHTML('陈旧账本条目', '账本里记录了、但磁盘上已经没有的文件（通常由手工删除 / 搬走文件造成）。',
+      (it.missingFiles || []).map(x => `<div class="ir-main">${escapeHtml(x.rel)}</div>`), c.missingFiles || 0, cap)}
+    ${inspectSectionHTML('未收录文件', '磁盘上存在、但账本尚未记录的文件（重新扫描后会被收录）。',
+      (it.untrackedFiles || []).map(x => `<div class="ir-main">${escapeHtml(x.rel)}</div>`
+        + `<div class="ir-sub">${fmtSize(x.size)}</div>`), c.untrackedFiles || 0, cap)}
+    ${inspectSectionHTML('孤立维护信息', '账本 meta 里指向已不存在组的作者 / 标签记录；刷新一次文库（重新扫描）后会自动清理。',
+      (it.orphanMeta || []).map(x => `<div class="ir-main">${escapeHtml(x.rel)}</div>`), c.orphanMeta || 0, cap)}
+    <div class="ir-sec"><div class="ir-h">缓存与边界<span class="ir-count">${r.thumbnails ? r.thumbnails.files : 0}</span></div>
+      <div class="ir-hint">此处只统计大小，不清理任何缓存。</div>
+      <div class="ir-kvline">.thumbnails 缓存：<b>${r.thumbnails ? r.thumbnails.files : 0} 个文件 · ${fmtSize(r.thumbnails ? r.thumbnails.size : 0)}</b></div>
+      <div class="ir-kvline">抽样哈希候选上限 ${L.hashCandidates || 0}${r.skippedHashes ? `，本次另有 <b>${r.skippedHashes}</b> 个候选未参与比对` : '，本次全部参与比对'}</div>
+    </div>`;
+}
+$('#btn-lib-inspect').onclick = async () => {
+  if (!state.libRoot) { toast('请先创建或选择文库', true); return; }
+  const r = await runLongTask('文库体检', (id) => window.api.libInspect(state.libRoot, id));
+  if (r.cancelled) { toast('体检已取消'); return; }
+  if (r.error) { toast(r.error, true); return; }
+  showModal('文库体检报告', inspectReportHTML(r), async () => {}, '关闭', null,
+    { wide: true, enterOK: false, noFocus: true });
+  $('#modal-cancel').classList.add('hidden');   // 只读报告只有「关闭」一个出口
+};
 
 $('#btn-new-group').onclick = () => {
   if (!state.libData) { toast('请先创建或选择文库', true); return; }
@@ -3401,7 +3612,8 @@ $('#btn-add-to-group').onclick = async () => {
   const g = state.libSel.data;
   const files = await pickFilesSafe();
   if (!files || !files.length) return;
-  const r = await window.api.libAddFiles(g.path, files);
+  const r = await runLongTask('添加文件到组', (id) => window.api.libAddFiles(g.path, files, id));
+  if (r.cancelled) { toast('任务已取消，已移动的文件保留'); await loadLibrary(true); return; }
   if (r.error) { toast(r.error, true); return; }
   if (r.failed.length) toast(`${r.failed.length} 个失败：${r.failed[0].reason}`, true);
   else toast(`已移动 ${r.done.length} 个文件到「${g.displayName}」（原位置不再保留）`);
@@ -3630,10 +3842,10 @@ async function submitBatch() {
   okBtn.textContent = '正在添加…';
   let r;
   try {
-    r = await window.api.libBatchAdd({
+    r = await runLongTask('批量添加（文件）', (id) => window.api.libBatchAdd({
       root: b.loc.libPath, target, sources: b.sources,
-      author: b.author, tags: b.tags
-    });
+      author: b.author, tags: b.tags, taskId: id
+    }));
   } catch (err) {
     b.busy = false; okBtn.disabled = false; okBtn.textContent = '开始添加';
     toast('批量添加失败：' + err.message, true);
@@ -3642,6 +3854,7 @@ async function submitBatch() {
   b.busy = false;
   okBtn.disabled = false;
   okBtn.textContent = '开始添加';
+  if (r.cancelled) { toast('任务已取消，已移动的文件保留'); await loadLibrary(true); return true; }
   if (r.error) { toast(r.error, true); return true; }
   toast(`已移动 ${r.done} 个文件（原位置不再保留）${r.failed.length ? `，${r.failed.length} 个失败` : ''}${r.skipped ? `，跳过 ${r.skipped} 个` : ''}`);
   addRecentAdded(r.added, r.root);
@@ -3902,10 +4115,10 @@ async function submitBatchGroups() {
   okBtn.textContent = '正在创建…';
   let r;
   try {
-    r = await window.api.libBatchAddGroups({
+    r = await runLongTask('批量添加（组）', (id) => window.api.libBatchAddGroups({
       root: b.loc.libPath, target, sources: b.sources.map(s => s.path),
-      author: b.author, tags: b.tags
-    });
+      author: b.author, tags: b.tags, taskId: id
+    }));
   } catch (err) {
     b.busy = false; okBtn.disabled = false; okBtn.textContent = '开始添加';
     toast('批量添加（组）失败：' + err.message, true);
@@ -3914,6 +4127,7 @@ async function submitBatchGroups() {
   b.busy = false;
   okBtn.disabled = false;
   okBtn.textContent = '开始添加';
+  if (r.cancelled) { toast('任务已取消，已创建的组保留'); await loadLibrary(true); return true; }
   if (r.error) { toast(r.error, true); return true; }
   const failPart = r.failed.length ? `，${r.failed.length} 个失败（${r.failed[0].reason}）` : '';
   toast(`已创建 ${r.done} 个组${failPart}${r.skipped ? `，跳过 ${r.skipped} 个（已在文库内）` : ''}`);
@@ -3988,10 +4202,11 @@ $('#btn-prev-file').onclick = () => stepPreview(-1);
 $('#btn-next-file').onclick = () => stepPreview(1);
 
 // ---------- 可拖拽分隔条 ----------
-function setupSplitter(handleId, panelId, side, storageKey) {
+// storeKey 为 fm_state 里的字段名（leftW / rightW），不再各自占一个 localStorage 键
+function setupSplitter(handleId, panelId, side, storeKey) {
   const handle = $(handleId);
   const panel = $(panelId);
-  const saved = localStorage.getItem(storageKey);
+  const saved = getLocal(storeKey);
   if (saved) panel.style.setProperty(side, saved + 'px');
   handle.addEventListener('mousedown', (e) => {
     e.preventDefault();
@@ -4008,15 +4223,15 @@ function setupSplitter(handleId, panelId, side, storageKey) {
       handle.classList.remove('dragging');
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
-      localStorage.setItem(storageKey, parseInt(panel.getBoundingClientRect().width));
+      setLocal(storeKey, parseInt(panel.getBoundingClientRect().width));
       onViewportChanged();   // 分隔条宽度变化后重算每页卡片数
     };
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
   });
 }
-setupSplitter('#split-left', '#left-panel', '--left-w', 'fm_left_w');
-setupSplitter('#split-right', '#detail-panel', '--right-w', 'fm_right_w');
+setupSplitter('#split-left', '#left-panel', '--left-w', 'leftW');
+setupSplitter('#split-right', '#detail-panel', '--right-w', 'rightW');
 
 // ---------- 键盘 ----------
 document.addEventListener('keydown', (e) => {
@@ -4034,6 +4249,7 @@ document.addEventListener('keydown', (e) => {
 
 // ---------- 启动 ----------
 (async function init() {
+  if (LOCAL_STORE_REPAIRED) toast(`本地设置已校验，清理 ${LOCAL_STORE_REPAIRED} 项失效内容`);
   state.homeDirs = await window.api.homeDirs();
   applyHistoryHidden();
   renderSearchMode();

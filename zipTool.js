@@ -230,10 +230,14 @@ async function createSplitZip(srcDir, outFile, splitSize, onProgress) {
     for (let i = 0; i < groups.length; i++) {
       const p = path.join(dir, names[i]);
       written.push(p);
-      const r = await writeZipFile(groups[i], p);
+      const before = done, volText = `第 ${i + 1} / ${groups.length} 卷`;
+      // 卷内进度映射到「全局条目数」，取消时 onProgress 抛错：本卷由 writeZipFile 清理，
+      // 已写出的其它卷由下面的 catch 一并清理，绝不留下半套分卷
+      const r = await writeZipFile(groups[i], p,
+        onProgress ? (k, n) => onProgress(before + k, entries.length, volText) : null);
       parts.push({ file: names[i], entries: r.entries, size: r.size });
       done += groups[i].length;
-      if (onProgress) onProgress(done, entries.length);
+      if (onProgress) onProgress(done, entries.length, volText);
     }
     const manifest = {
       format: 'fm-lib-split', version: 1, name: base,
@@ -443,16 +447,27 @@ async function extractZip(zipPath, destDir, opts = {}) {
     }
     if (usable.length > maxFiles) throw new Error('压缩包内文件过多，已拒绝');
     if (!usable.length) throw new Error('压缩包里没有可导入的文件');
-    // 兼容「整个文库文件夹被压缩」的情况：若所有文件条目都挂在同一个顶层目录下，剥掉这一层
+    // 兼容「整个文库文件夹被压缩」的情况：若所有文件条目都挂在同一个顶层目录下，剥掉这一层。
+    // 但程序自己生成的副本里一定有根级 .library-index.json，它的「同一顶层目录」其实是大类名，
+    // 绝不能剥；第三方压缩包里的账本会多一层库名，仍走原来的剥离逻辑。
     const fileEntries = usable.filter(e => !e.isDir);
+    const isOwnArchive = usable.some(e =>
+      e.segs.length === 1 && /^\.library-index\.json$/i.test(e.segs[0]));
     let strip = 0;
-    if (opts.stripRoot !== false && fileEntries.length && fileEntries.every(e => e.segs.length > 1 && e.segs[0] === fileEntries[0].segs[0])) {
+    if (opts.stripRoot !== false && !isOwnArchive && fileEntries.length && fileEntries.every(e => e.segs.length > 1 && e.segs[0] === fileEntries[0].segs[0])) {
       strip = 1;
     }
     const root = path.resolve(destDir);
     await fsp.mkdir(root, { recursive: true });
     let written = 0;
-    for (const e of usable) {
+    // 每个条目既是取消检查点，也是进度上报点；opts 由「转入」传入，普通调用不传时行为不变
+    const tick = (i, text) => {
+      if (opts.checkCancel) opts.checkCancel();
+      if (opts.onProgress) opts.onProgress(i + 1, usable.length, text);
+    };
+    for (let i = 0; i < usable.length; i++) {
+      const e = usable[i];
+      tick(i, e.name);
       const segs = strip ? e.segs.slice(1) : e.segs;
       if (!segs.length) continue;
       const target = path.resolve(root, ...segs);
@@ -492,6 +507,7 @@ async function extractZip(zipPath, destDir, opts = {}) {
       }
       written++;
     }
+    if (opts.onProgress) opts.onProgress(usable.length, usable.length, '解压完成');
     return { files: written, bytes: total, strippedRoot: strip === 1 };
   } finally {
     await fh.close().catch(() => {});

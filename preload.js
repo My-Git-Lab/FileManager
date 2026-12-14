@@ -16,10 +16,11 @@ contextBridge.exposeInMainWorld('api', {
   readText: (p) => ipcRenderer.invoke('fs:readText', p),
   detail: (p) => ipcRenderer.invoke('fs:detail', p),
   libScan: (root) => ipcRenderer.invoke('lib:scan', root),
+  libInspect: (root, taskId) => ipcRenderer.invoke('lib:inspect', { root, taskId }),
   libList: () => ipcRenderer.invoke('lib:list'),
   libCreate: (parentPath, name) => ipcRenderer.invoke('lib:create', { parentPath, name }),
-  libMigrate: (oldPath, newParent, asZip, splitSize) => ipcRenderer.invoke('lib:migrate', { oldPath, newParent, asZip, splitSize }),
-  libImportArchive: (zipPath, parentPath) => ipcRenderer.invoke('lib:importArchive', { zipPath, parentPath }),
+  libMigrate: (oldPath, newParent, asZip, splitSize, taskId) => ipcRenderer.invoke('lib:migrate', { oldPath, newParent, asZip, splitSize, taskId }),
+  libImportArchive: (zipPath, parentPath, taskId) => ipcRenderer.invoke('lib:importArchive', { zipPath, parentPath, taskId }),
   libRemove: (libPath) => ipcRenderer.invoke('lib:remove', libPath),
   libTrash: (libPath) => ipcRenderer.invoke('lib:trash', libPath),
   libRelocate: (oldPath, newPath) => ipcRenderer.invoke('lib:relocate', { oldPath, newPath }),
@@ -28,7 +29,7 @@ contextBridge.exposeInMainWorld('api', {
   libCreateCategory: (root, name) => ipcRenderer.invoke('lib:createCategory', { root, name }),
   libCreateGroup: (root, categoryName, groupName) =>
     ipcRenderer.invoke('lib:createGroup', { root, categoryName, groupName }),
-  libAddFiles: (groupPath, files) => ipcRenderer.invoke('lib:addFiles', { groupPath, files }),
+  libAddFiles: (groupPath, files, taskId) => ipcRenderer.invoke('lib:addFiles', { groupPath, files, taskId }),
   libSetMeta: (root, rel, level, patch) =>
     ipcRenderer.invoke('lib:setMeta', { root, rel, level, patch }),
   libTagBanks: () => ipcRenderer.invoke('lib:tagBanks'),
@@ -45,5 +46,15 @@ contextBridge.exposeInMainWorld('api', {
   libBatchAddGroups: (payload) => ipcRenderer.invoke('lib:batchAddGroups', payload),
   thumbBatch: (srcs) => ipcRenderer.invoke('thumb:batch', srcs),
   thumbStats: () => ipcRenderer.invoke('thumb:stats'),
-  thumbClear: () => ipcRenderer.invoke('thumb:clear')
+  thumbClear: () => ipcRenderer.invoke('thumb:clear'),
+  taskCancel: (id) => ipcRenderer.invoke('task:cancel', { id: String(id || '') }),
+  // 固定通道的单向进度订阅：渲染层只能收到主进程推来的进度，不能监听任意频道
+  onTaskProgress: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const listener = (_event, payload) => {
+      if (payload && typeof payload.id === 'string') cb(payload);
+    };
+    ipcRenderer.on('task:progress', listener);
+    return () => ipcRenderer.removeListener('task:progress', listener);
+  }
 });
